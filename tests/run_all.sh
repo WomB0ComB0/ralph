@@ -22,7 +22,9 @@ run() {
         printf '  PASS  %-9s %s\n' "$name" "$summary"
     else
         printf '  FAIL  %-9s (exit %s) %s\n' "$name" "$rc" "$summary"
-        printf '%s\n' "$out" | grep -iE 'fail' | head -8
+        # A passing assertion may mention "failure". Prefer actual errors.
+        printf '%s\n' "$out" | grep -iE '^[[:space:]]*(FAIL|ERROR)|syntax error|unbound variable' | head -8 ||
+            printf '%s\n' "$out" | tail -8
         fail=1
     fi
 }

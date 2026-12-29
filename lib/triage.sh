@@ -77,24 +77,26 @@ _triage_sanitize_untrusted() {
 # the harness that governs it. A no-op for every other repo (guarded on the
 # ralph.sh + execute_iteration signature, so a target's unrelated lib/ is untouched).
 _triage_strip_self_control_surface() {
-    local work="${1:-}" repo="${2:-}" p
-    [[ -n "$work" && -f "$work/ralph.sh" && -f "$work/lib/engine.sh" ]] || return 0
-    grep -q 'execute_iteration' "$work/lib/engine.sh" 2>/dev/null || return 0
-    # Revert per-path: `git checkout -- a b c` is all-or-nothing (one pathspec that
-    # doesn't exist in an older self-commit would abort reverting the others), so
-    # check out each path independently. `git clean` is per-path safe (exits 0
-    # regardless) and is what removes NEWLY injected files under these paths — the
-    # primary attack vector.
-    # .github is in this list unconditionally: workflow autofix mode may let an agent edit CI
-    # definitions on a TARGET repo, but Ralph's own workflows are part of the surface that decides
-    # what Ralph does, so they stay off-limits even when that mode is on.
-    ( cd "$work" || exit 0
-      for p in ralph.sh lib scripts tests install.sh benchmark.sh benchmark_analyzer.py .ralphrc ralph.json ralph.targets .github; do
-          git checkout -- "$p" 2>/dev/null || true
-      done
-      git clean -fd -- lib scripts tests install.sh benchmark.sh benchmark_analyzer.py .github 2>/dev/null || true
-    ) || true
-    log_warning "[$repo] target looks like the Ralph harness — discarded changes to its own control surface (lib/, ralph.sh, scripts/, tests/, install.sh, benchmark*, .github/, config/allowlist)."
+    local work="${1:-}" repo="${2:-}"
+    # Identify the harness from its original tree. The provider might have
+    # deleted or staged changes to either of the signature files.
+    [[ -n "$work" ]] || return 0
+    git -C "$work" cat-file -e HEAD:ralph.sh 2>/dev/null || return 0
+    git -C "$work" grep -q -F execute_iteration HEAD -- lib/engine.sh 2>/dev/null || return 0
+    # Restore the original index before removing previously staged additions.
+    # A single NUL-delimited batch restores only dirty tracked files, including
+    # deletions. Older checkouts need not contain every protected path.
+    local -a protected=(ralph.sh lib native scripts tests install.sh benchmark.sh benchmark_analyzer.py .ralphrc ralph.json ralph.targets .github)
+    (
+        set -o pipefail
+        cd "$work" || exit 1
+        git reset --quiet HEAD -- "${protected[@]}" || exit 1
+        git clean -qfd -- "${protected[@]}" || exit 1
+        git ls-files -mz -- "${protected[@]}" | git checkout-index -fz --stdin || exit 1
+        status=$(git status --porcelain -- "${protected[@]}") || exit 1
+        [[ -z "$status" ]]
+    ) || { log_error "[$repo] cannot establish a clean Ralph control surface."; return 1; }
+    log_warning "[$repo] target looks like the Ralph harness — discarded changes to its own control surface (lib/, native/, ralph.sh, scripts/, tests/, install.sh, benchmark*, .github/, config/allowlist)."
 }
 
 # Load the explicit repo allowlist (owner/repo per line). RALPH_TARGETS (comma/space/newline
@@ -104,7 +106,9 @@ _triage_strip_self_control_surface() {
 triage_load_targets() {
     local dir="${1:-${PROJECT_DIR:-.}}"
     {
-        if [[ -n "${RALPH_TARGETS:-}" ]]; then
+        if [[ -n "${RALPH_PATROL_TARGETS_FILE:-}" ]]; then
+            [[ -f "$RALPH_PATROL_TARGETS_FILE" ]] && cat "$RALPH_PATROL_TARGETS_FILE"
+        elif [[ -n "${RALPH_TARGETS:-}" ]]; then
             printf '%s\n' "$RALPH_TARGETS" | tr ',' '\n' | tr ' ' '\n'
         else
             local f="${RALPH_TARGETS_FILE:-$dir/ralph.targets}"
@@ -128,7 +132,7 @@ _triage_parse_runs() {
     local repo="$1"
     jq -r --arg r "$repo" '
         arrays[] |"medium\t\($r)\tci\t\((.name // "workflow")) failed on \((.headBranch // "?"))\t\((.url // ""))"
-    ' 2>/dev/null || true
+    ' 2>/dev/null
 }
 
 # Parse a `gh api .../alerts` array (kind: dependabot | code-scanning | secret-scanning).
@@ -137,33 +141,29 @@ _triage_parse_alerts() {
     case "$kind" in
         dependabot)
             jq -r --arg r "$repo" 'arrays[] | select((.state // "open")=="open")
-                | "\((.security_advisory.severity // "low"))\t\($r)\tdependabot\t\((.dependency.package.name // "?")): \(((.security_advisory.summary | select(length > 0)) // "vulnerable dependency"))\t\((.html_url // ""))"' 2>/dev/null || true ;;
+                | "\((.security_advisory.severity // "low"))\t\($r)\tdependabot\t\((.dependency.package.name // "?")): \(((.security_advisory.summary | select(length > 0)) // "vulnerable dependency"))\t\((.html_url // ""))"' 2>/dev/null ;;
         code-scanning)
             jq -r --arg r "$repo" 'arrays[] | select((.state // "open")=="open")
-                | "\((.rule.security_severity_level // .rule.severity // "warning"))\t\($r)\tcode-scan\t\(((.rule.description | select(length > 0)) // (.rule.name | select(length > 0)) // .rule.id // "code scanning alert"))\t\((.html_url // ""))"' 2>/dev/null || true ;;
+                | "\((.rule.security_severity_level // .rule.severity // "warning"))\t\($r)\tcode-scan\t\(((.rule.description | select(length > 0)) // (.rule.name | select(length > 0)) // .rule.id // "code scanning alert"))\t\((.html_url // ""))"' 2>/dev/null ;;
         secret-scanning)
             jq -r --arg r "$repo" 'arrays[] | select((.state // "open")=="open")
-                | "high\t\($r)\tsecret\t\(((.secret_type_display_name | select(length > 0)) // (.secret_type | select(length > 0)) // "leaked secret"))\t\((.html_url // ""))"' 2>/dev/null || true ;;
+                | "high\t\($r)\tsecret\t\(((.secret_type_display_name | select(length > 0)) // (.secret_type | select(length > 0)) // "leaked secret"))\t\((.html_url // ""))"' 2>/dev/null ;;
     esac
 }
 _triage_is_transient_gh_error() {
     ralph_github_is_transient_error "$1"
 }
 
+# A failed read cannot establish absence. Keep collecting independent feeds.
 _triage_gh_json_or_incomplete() {
-    local label="$1" repo="$2" fallback="$3"
-    shift 3
-    local out
-    if out=$("$@" 2>&1); then
+    local label="$1" repo="$2" out
+    shift 2
+    if out=$("$@" 2>/dev/null); then
         printf '%s' "$out"
         return 0
     fi
-    if _triage_is_transient_gh_error "$out"; then
-        log_warning "[$repo] incomplete triage scan: transient GitHub failure while reading $label: $out"
-        return 75
-    fi
-    printf '%s' "$fallback"
-    return 0
+    log_warning "[$repo] incomplete triage scan while reading $label" >&2
+    return 75
 }
 
 _triage_gh_or_transient() {
@@ -196,24 +196,98 @@ _triage_default_branch() {
     printf '%s' "$out"
 }
 
-# Read-only scan of ONE repo: failing CI + the three security-alert feeds. Each gh call is
-# guarded — a missing scope, disabled feature, or unknown repo just yields no findings.
+# Read all conclusions so a later green run can supersede a failure. Use the
+# workflow ID because unrelated workflows can share the same display name.
+_triage_current_failed_runs() {
+    local repo="$1" limit="${2:-5}" context="${3:-scan}" window="${RALPH_TRIAGE_CI_WINDOW:-100}"
+    local fields="databaseId,name,workflowDatabaseId,headBranch,url,status,conclusion"
+    local rc=0 runs branches summary output
+    [[ "$window" =~ ^[1-9][0-9]{0,3}$ ]] || window=100
+    [[ "$limit" =~ ^(0|[1-9][0-9]{0,3})$ ]] || limit=5
+    if [[ "$context" == "autofix" ]]; then
+        runs=$(_triage_gh_or_transient "listing failing CI runs" "$repo" gh run list --repo "$repo" --limit "$window" --json "$fields") || rc=$?
+    else
+        runs=$(_triage_gh_json_or_incomplete "workflow runs" "$repo" gh run list --repo "$repo" --limit "$window" --json "$fields") || rc=$?
+    fi
+    if [[ "$rc" -ne 0 ]]; then printf '%s' "$runs"; return "$rc"; fi
+    # Preserve newest-first order across grouping. Truncation is sufficient for
+    # picking one failure but never evidence that older findings have resolved.
+    if ! summary=$(jq -ces --argjson window "$window" '
+        select(length == 1) | .[0] | arrays
+        | select(all(.[]; (.databaseId | type == "number") and (.workflowDatabaseId | type == "number")
+            and (.headBranch | type == "string") and (.url | type == "string")
+            and (.status | type == "string") and (.conclusion | type == "string")))
+        | {full: (length >= $window), runs: (
+            to_entries | map(select(.value.status == "completed" and (.value.conclusion | IN("success","failure"))))
+            | group_by([.value.workflowDatabaseId, .value.headBranch])
+            | map(min_by(.key)) | sort_by(.key)
+            | map(.value | select(.conclusion == "failure")))}
+    ' <<< "$runs" 2>/dev/null); then
+        log_warning "[$repo] incomplete triage scan: malformed workflow history" >&2
+        printf '[]'
+        return 75
+    fi
+    # One bounded page. Only a complete branch inventory proves deletion.
+    # Stream JSON on stdin rather than expanding all branch names into argv.
+    if jq -e '.runs | length > 0' <<< "$summary" >/dev/null; then
+        if branches=$(gh api "repos/$repo/branches?per_page=100" 2>/dev/null) &&
+           output=$(printf '%s\n%s\n' "$summary" "$branches" | jq -ces '
+                select(length == 2) | .[1] as $b
+                | select(($b | type == "array" and length > 0 and length < 100)
+                    and all($b[]; .name | type == "string" and length > 0))
+                | (INDEX($b[]; .name)) as $live
+                | .[0] | .runs |= map(select(.headBranch == "" or $live[.headBranch] != null))
+           ' 2>/dev/null); then
+            summary="$output"
+        else
+            rc=75
+        fi
+    fi
+    if ! jq -ce --argjson n "$limit" '.runs[:$n]' <<< "$summary"; then return 75; fi
+    if [[ "$context" == "scan" ]]; then
+        jq -e --argjson n "$limit" '(.full | not) and (.runs | length <= $n)' <<< "$summary" >/dev/null || rc=75
+        return "$rc"
+    fi
+    return 0
+}
+
+# One extra row separates exactly 30 findings from a truncated snapshot.
+_triage_scan_alerts() {
+    local repo="$1" kind="$2" data count
+    data=$(_triage_gh_json_or_incomplete "$kind alerts" "$repo" gh api "repos/$repo/$kind/alerts?state=open&per_page=31") || return 75
+    count=$(jq -ers '
+        select(length == 1) | .[0] | arrays
+        | select(all(.[]; .state == "open" and (.number | type == "number") and
+            (.html_url | type == "string" and length > 0))) | length
+    ' <<< "$data" 2>/dev/null) || return 75
+    if [[ "$count" -gt 30 ]]; then
+        data=$(jq -c '.[:30]' <<< "$data") || return 75
+    fi
+    _triage_parse_alerts "$repo" "$kind" <<< "$data" || return 75
+    [[ "$count" -le 30 ]] || return 75
+    return 0
+}
+
+# Return 75 on any gap. A partial report can add findings. Only feeds fully
+# observed in this scan may resolve anything, and a digest needs every feed.
 triage_scan_repo() {
-    local repo="$1" ci_limit="${RALPH_TRIAGE_CI_LIMIT:-5}" rc=0 out
-    out=$(_triage_gh_json_or_incomplete "workflow runs" "$repo" "[]"         gh run list --repo "$repo" --status failure --limit "$ci_limit" --json name,headBranch,url) || rc=$?
-    printf '%s' "$out" | _triage_parse_runs "$repo"
-    [[ "$rc" -ne 0 ]] && return "$rc"
-
-    out=$(_triage_gh_json_or_incomplete "Dependabot alerts" "$repo" "[]"         gh api "repos/$repo/dependabot/alerts?state=open&per_page=30") || rc=$?
-    printf '%s' "$out" | _triage_parse_alerts "$repo" dependabot
-    [[ "$rc" -ne 0 ]] && return "$rc"
-
-    out=$(_triage_gh_json_or_incomplete "code-scanning alerts" "$repo" "[]"         gh api "repos/$repo/code-scanning/alerts?state=open&per_page=30") || rc=$?
-    printf '%s' "$out" | _triage_parse_alerts "$repo" code-scanning
-    [[ "$rc" -ne 0 ]] && return "$rc"
-
-    out=$(_triage_gh_json_or_incomplete "secret-scanning alerts" "$repo" "[]"         gh api "repos/$repo/secret-scanning/alerts?state=open&per_page=30") || rc=$?
-    printf '%s' "$out" | _triage_parse_alerts "$repo" secret-scanning
+    local repo="$1" ci_limit="${RALPH_TRIAGE_CI_LIMIT:-5}" rc=0 out feed category
+    _TRIAGE_COMPLETE_FEEDS=()
+    out=$(_triage_current_failed_runs "$repo" "$ci_limit") || rc=75
+    _triage_parse_runs "$repo" <<< "$out" || rc=75
+    if [[ "$rc" -eq 0 ]]; then _TRIAGE_COMPLETE_FEEDS+=(ci); fi
+    for feed in dependabot code-scanning secret-scanning; do
+        case "$feed" in
+            code-scanning) category=code-scan ;;
+            secret-scanning) category=secret ;;
+            *) category=dependabot ;;
+        esac
+        if _triage_scan_alerts "$repo" "$feed"; then
+            _TRIAGE_COMPLETE_FEEDS+=("$category")
+        else
+            rc=75
+        fi
+    done
     return "$rc"
 }
 
@@ -238,38 +312,25 @@ _triage_signal_type() {
     printf 'triage_%s_%s\n' "$cat" "${repo//[^a-zA-Z0-9]/_}"
 }
 
-_triage_signal_key() {
-    local sev="$1" repo="$2" cat="$3" summary="$4" url="$5" type evidence
-    declare -F _signal_theme_key >/dev/null 2>&1 || return 1
-    type=$(_triage_signal_type "$cat" "$repo")
-    evidence="$summary${url:+ ($url)}"
-    _signal_theme_key "$type" "$evidence"
-}
-
+# Caller supplies the fully observed feed identities and the exact signal keys
+# returned by record_signal. Match the repo in the observation too, since slug
+# normalization can map different repo names onto the same type.
 _triage_reconcile_signals() {
-    local key_file="$1"; shift
     command_exists jq || return 0
     declare -F signal_resolve >/dev/null 2>&1 || return 0
     local dir="${SIGNAL_DIR:-.ralph/artifacts/signals}"
     [[ -d "$dir" ]] || return 0
-    local f status type key repo repo_norm matched resolved=0
-    for f in "$dir"/*.json; do
+    local f key identity resolved=0
+    for f in "$dir"/triage-*.json; do
         [[ -f "$f" ]] || continue
-        status=$(jq -r '.status // ""' "$f" 2>/dev/null) || continue
-        [[ "$status" == "open" || "$status" == "ack" ]] || continue
-        type=$(jq -r '.type // ""' "$f" 2>/dev/null) || continue
-        [[ "$type" == triage_* ]] || continue
-        matched=0
-        for repo in "$@"; do
-            repo_norm="${repo//[^a-zA-Z0-9]/_}"
-            case "$type" in triage_*_"$repo_norm") matched=1; break ;; esac
-        done
-        [[ "$matched" == "1" ]] || continue
-        key=$(basename "$f" .json)
-        if [[ ! -f "$key_file" ]] || ! grep -Fxq "$key" "$key_file" 2>/dev/null; then
-            signal_resolve "$key" "auto-resolved: absent from latest complete triage scan" >/dev/null 2>&1 || true
-            resolved=$((resolved + 1))
-        fi
+        key="${f##*/}"; key="${key%.json}"
+        [[ "$key" =~ ^[a-z0-9-]+$ && -z "${observed[$key]:-}" ]] || continue
+        identity=$(jq -er --arg key "$key" '
+            select(.theme_key == $key and (.status == "open" or .status == "ack"))
+            | .type + " " + .observation' "$f" 2>/dev/null) || continue
+        [[ "$identity" =~ ^[a-zA-Z0-9_./[:space:]-]+$ && -n "${covered[$identity]:-}" ]] || continue
+        signal_resolve "$key" "auto-resolved: absent from latest complete triage scan" >/dev/null 2>&1 || continue
+        resolved=$((resolved + 1))
     done
     [[ "$resolved" -gt 0 ]] && log_info "Auto-resolved $resolved stale triage signal(s) absent from the latest complete scan."
     return 0
@@ -331,7 +392,7 @@ _triage_redact_provider_transcript() {
 
 _triage_autofix_operator_action() {
     local outcome="$1" reason="$2" filter_context="${3:-}"
-    if [[ "$filter_context" == workflow:* ]]; then
+    if [[ "$filter_context" == workflow:* ]] && ! _triage_workflow_fix_enabled; then
         printf 'inspect_source_only_policy'
     elif [[ "$outcome" == "executor_failure" ]]; then
         printf 'fix_executor_environment_then_retry'
@@ -429,7 +490,11 @@ _triage_autofix_nochange_reason() {
         return 0
     fi
     if [[ "$filter_context" == workflow:* ]]; then
-        printf 'workflow-backed alert produced no source diff in source-only autofix mode'
+        if _triage_workflow_fix_enabled; then
+            printf 'workflow-backed alert produced no eligible workflow diff'
+            return 0
+        fi
+        printf 'workflow-backed alert skipped before model dispatch in source-only autofix mode'
         return 0
     fi
     if [[ -n "$pre_filter_status" ]]; then
@@ -533,18 +598,16 @@ _triage_write_autofix_failure_diag() {
 
 
 _triage_alert_workflow_path() {
-    local alert_json="$1" path="$2" analysis_key tool
-    analysis_key=$(printf '%s' "$alert_json" | jq -r '.most_recent_instance.analysis_key // .analysis_key // ""' 2>/dev/null || true)
-    tool=$(printf '%s' "$alert_json" | jq -r '.tool.name // ""' 2>/dev/null || true)
-    if [[ "$analysis_key" == .github/workflows/* ]]; then
-        printf '%s\n' "${analysis_key%%:*}"
-        return 0
+    # analysis_key identifies the scanner workflow. Only the finding's own
+    # location can authorize a workflow edit. Some linters emit just a basename.
+    local alert_json="$1" path="${2#./}" tool
+    if [[ "$path" != */* ]]; then
+        tool=$(jq -r '.tool.name // "" | ascii_downcase' <<< "$alert_json" 2>/dev/null) || return 1
+        [[ "$tool" == zizmor || "$tool" == actionlint ]] || return 1
+        path=".github/workflows/$path"
     fi
-    if [[ "$path" != */* && "$tool" == "zizmor" ]]; then
-        printf '.github/workflows/%s\n' "$path"
-        return 0
-    fi
-    return 1
+    [[ "$path" =~ ^\.github/workflows/[a-zA-Z0-9_.-]+\.ya?ml$ ]] || return 1
+    printf '%s\n' "$path"
 }
 
 _triage_alert_workflow_context() {
@@ -690,6 +753,21 @@ EOF
     return 0
 }
 
+# Check the staged index that will actually be committed. A workflow alert
+# authorizes a modification of one existing file, never a mode change or rename.
+_triage_staged_scope() {
+    local work="$1" context="$2" finding="$3" files summary
+    if [[ "$context" == workflow:* ]]; then
+        _triage_workflow_fix_enabled || return 1
+        files=$(git -C "$work" diff --cached --no-renames --name-status HEAD) || return 1
+        [[ "$files" == $'M\t'"${context#workflow:}" ]] || return 1
+        summary=$(git -C "$work" diff --cached --summary HEAD) || return 1
+        [[ -z "$summary" && -f "$work/${context#workflow:}" && ! -L "$work/${context#workflow:}" ]]
+    elif [[ "$finding" == sec:* ]] || ! _triage_workflow_fix_enabled; then
+        git -C "$work" diff --quiet --cached HEAD -- .github
+    fi
+}
+
 # Opt-in gate for workflow autofix. DEFAULT OFF. Ralph's autofix is source-only, so a fix that can
 # live nowhere but .github/workflows/ is normally discarded after the agent has already found it
 # (a real, recurring dead-end: an action drops a CLI flag, and the workflow is the only place to
@@ -710,6 +788,16 @@ _triage_workflow_prompt_clause() {
     else
         printf 'Do NOT deliberately change dependency versions or CI/workflow files — fix it in the source.'
     fi
+}
+
+# Scope sentence for a code-scanning alert that lives IN a workflow file (zizmor/actionlint/CodeQL
+# actions rules), used only when workflow autofix mode is on. The general clause above forbids
+# touching `permissions:` and swapping actions, which would forbid the actual fixes here (narrowing
+# permissions, pinning an action to a SHA), so this names the allowed moves and keeps the hard
+# limits: never widen, never add secrets, never change who or what triggers the job.
+_triage_security_workflow_clause() {
+    local workflow_path="$1"
+    printf 'Fix the alert with a MINIMAL edit to %s and no other file. Typical fixes: for template injection, pass the ${{ }} value through an env: entry and use it as a quoted shell variable; for an unpinned action, pin the SAME action to its full 40-character commit SHA with the original tag as a trailing comment, resolving the SHA with `git ls-remote https://github.com/OWNER/REPO refs/tags/TAG` (never invent a SHA; if you cannot resolve it, leave that line unchanged); for persisted checkout credentials, add `persist-credentials: false` to that checkout step; for excessive permissions, NARROW `permissions:` to what the job uses. Never widen permissions, add or expose secrets, change triggers or `if:` actor conditions, or replace an action with a different one. Do NOT change dependency versions or lockfiles.' "$workflow_path"
 }
 
 # Git author identity for Ralph's automated commits. Configurable via RALPH_BOT_NAME /
@@ -803,16 +891,34 @@ EOF
     return 0
 }
 
+# Build the CI prompt only after the PR marker and branch checks pass.
+_triage_ci_prompt() {
+    local repo="$1" run_id="$2" run_url="$3" logs full logs_rc=0
+    full=$(_triage_gh_or_transient "reading failed CI logs for run $run_id" "$repo" gh run view "$run_id" --repo "$repo" --log-failed) || logs_rc=$?
+    if [[ "$logs_rc" -ne 0 ]]; then
+        log_warning "[$repo] could not read failing-log output for $run_id" >&2
+        return "$logs_rc"
+    fi
+    logs=$(printf '%s\n' "$full" | grep -iE 'error|failed|cannot|expected|undefined|not found|TS[0-9]{3,}' | grep -vE '^[[:space:]]*$' | tail -n 60) || logs=""
+    [[ -n "$logs" ]] || logs=$(printf '%s\n' "$full" | tail -n 80)
+    if [[ -z "$logs" ]]; then
+        log_error "[$repo] no failing-log output for run $run_id (expired/permissions?) — can't fix blind." >&2
+        return 1
+    fi
+    logs=$(_triage_sanitize_untrusted "ci-failure-log" "$logs")
+    printf 'The GitHub Actions CI run %s failed for %s.\n\nKey error lines:\n%s\n\nReproduce and fix this with a MINIMAL change (e.g. a type annotation, an import, or a renamed API) to the files named in the errors. You MAY install dependencies and run the failing check (typecheck/test/lint) to verify your fix actually passes. Do ALL work inside the current directory; do NOT create scratch directories or clones under /tmp (it is a small RAM disk that fills up). %s (Incidental lockfile updates from installing are fine; they are discarded automatically.)' "$run_url" "$repo" "$logs" "$(_triage_workflow_prompt_clause)"
+}
+
 _triage_apply_fix() {
     local repo="$1" base_branch="$2" branch="$3" prompt="$4" title="$5" body="$6" apply="${7:-0}" filter_context="${8:-}" finding_key="${9:-}"
-    prompt=$(_triage_ground_prompt "$title" "$prompt")
-    # iteration is referenced by run_ai_tool (status bar); set so the call is set -u safe standalone.
-    local default_branch iteration=1 default_rc=0
-    default_branch=$(_triage_default_branch "$repo") || default_rc=$?
-    if [[ "$default_rc" -eq 75 ]]; then return 0; elif [[ "$default_rc" -ne 0 ]]; then return 1; fi
+    local default_branch="${10:-}" run_id="${11:-}" run_url="${12:-}" iteration=1 default_rc=0
+    if [[ -z "$default_branch" ]]; then
+        default_branch=$(_triage_default_branch "$repo") || default_rc=$?
+        if [[ "$default_rc" -eq 75 ]]; then return 0; elif [[ "$default_rc" -ne 0 ]]; then return 1; fi
+    fi
 
     # Idempotency: one open ralph fix PR per finding. Skip (zero work) if one already exists.
-    if [[ -n "$finding_key" ]]; then
+    if [[ "$apply" == "1" && -n "$finding_key" ]]; then
         local _dup_list _dup _dup_rc=0
         _dup_list=$(_triage_gh_or_transient "checking for an existing fix PR" "$repo" gh pr list --repo "$repo" --state open --search "ralph-fix:$finding_key in:body" --json number,body) || _dup_rc=$?
         if [[ "$_dup_rc" -eq 75 ]]; then
@@ -822,7 +928,15 @@ _triage_apply_fix() {
             log_error "[$repo] failed to check for an existing fix PR: $_dup_list"
             return 1
         fi
-        _dup=$(printf '%s' "$_dup_list" | jq -r --arg m "<!-- ralph-fix:$finding_key -->" '[.[]? | select(.body // "" | contains($m)) | .number] | .[0] // empty' 2>/dev/null || true)
+        if ! _dup=$(jq -rs --arg m "<!-- ralph-fix:$finding_key -->" '
+            if length != 1 or (.[0] | type != "array" or length >= 30 or
+               any(.[]; (.number | type != "number") or (.body | type != "string")))
+            then error("incomplete PR lookup")
+            else [.[0][] | select(.body | contains($m)) | .number] | .[0] // empty end
+        ' <<< "$_dup_list" 2>/dev/null); then
+            log_warning "[$repo] deferred autofix: incomplete PR marker lookup."
+            return 0
+        fi
         if [[ -n "$_dup" ]]; then
             log_success "[$repo] already has an open fix PR #$_dup for $finding_key — skipping."
             return 0
@@ -851,6 +965,10 @@ _triage_apply_fix() {
         return 0
     fi
 
+    if [[ "$filter_context" == workflow:* ]] && ! _triage_workflow_fix_enabled; then
+        _triage_write_autofix_nochange_diag "$repo" "$base_branch" "$branch" "" "" "" "" "$filter_context"
+        return 0
+    fi
     command_exists git || { log_error "git is required for --apply."; return 1; }
     # A finding can name a branch Dependabot/renovate already deleted. Check before spending a
     # clone (and before the RETURN trap exists, so this stays a plain early return). Only a
@@ -860,6 +978,11 @@ _triage_apply_fix() {
     if [[ "$_br_rc" -eq 1 ]]; then
         log_info "[$repo] branch '$base_branch' no longer exists on the remote (stale finding) — skipping."
         return 0
+    fi
+    if [[ -n "$run_id" ]]; then
+        local logs_rc=0
+        prompt=$(_triage_ci_prompt "$repo" "$run_id" "$run_url") || logs_rc=$?
+        if [[ "$logs_rc" -eq 75 ]]; then return 0; elif [[ "$logs_rc" -ne 0 ]]; then return 1; fi
     fi
     # Keep temp cleanup explicit: RETURN traps outlive local scope in bash, so every
     # early-return path must clear the trap before the locals disappear under set -u.
@@ -901,13 +1024,18 @@ _triage_apply_fix() {
         fi
         log_error "[$repo] clone of branch '$base_branch' failed: $clone_out"; _triage_apply_fix_return 1; return $?
     fi
+    local base_oid
+    base_oid=$(git -C "$work" rev-parse --verify HEAD) || { _triage_apply_fix_return 1; return $?; }
+    if [[ "${SYNAPSE_ENABLED:-0}" == 1 ]]; then
+        prompt=$(_triage_ground_prompt "$title" "$prompt")
+    fi
     # Default to the tool's OWN model self-selection (opencode) unless a local model / pin is set:
     # run_ai_with_fallback always resolves a concrete model that may not be authenticated.
     local fix_model_source="fallback"
     [[ -z "${RALPH_LOCAL_MODEL:-}" && -z "${SELECTED_MODEL:-}" && "${TOOL:-opencode}" == "opencode" ]] && fix_model_source="selfselect"
     local ai_rc=0
     ( cd "$work" && export PROJECT_DIR="$work" RALPH_TOOL_TIMEOUT="$(_triage_autofix_timeout)"
-      git checkout -b "$branch" >/dev/null 2>&1   # already on $base_branch from the clone
+      git checkout -b "$branch" >/dev/null 2>&1 || exit 1
       if [[ "$fix_model_source" == "selfselect" ]]; then
           RALPH_ROLE=engineer retry_with_backoff "${AI_RETRY_ATTEMPTS:-2}" "${AI_RETRY_BASE_DELAY:-5}" -- run_ai_tool "${TOOL:-opencode}" "" "$prompt" "$lf" "$of"
       else
@@ -918,12 +1046,19 @@ _triage_apply_fix() {
         _triage_apply_fix_return "$RALPH_TRIAGE_RC_PROVIDER_FAILURE"; return $?
     fi
 
-    # Keep the fix SOURCE-ONLY: discard dep/lockfile/CI churn (tracked + untracked) so a PR opens
-    # only on a real intended change. Workflow autofix mode spares .github/workflows/.
+    # Never let the provider's own commits or staging bypass checkout-based
+    # filters. Preserve its working files while restoring the original index.
+    if [[ "$(git -C "$work" rev-parse HEAD)" != "$base_oid" ]] ||
+       ! git -C "$work" reset --quiet HEAD -- .; then
+        log_error "[$repo] refusing an unexpected provider commit or invalid index."
+        _triage_apply_fix_return "$RALPH_TRIAGE_RC_QUALITY_REJECT"; return $?
+    fi
     local pre_filter_status="" post_filter_status=""
     pre_filter_status=$(cd "$work" && git status --porcelain 2>/dev/null || true)
     _triage_filter_ci_churn "$work"
-    _triage_strip_self_control_surface "$work" "$repo"
+    _triage_strip_self_control_surface "$work" "$repo" || {
+        _triage_apply_fix_return "$RALPH_TRIAGE_RC_QUALITY_REJECT"; return $?
+    }
     post_filter_status=$(cd "$work" && git status --porcelain 2>/dev/null || true)
 
     if [[ -z "$post_filter_status" ]]; then
@@ -947,14 +1082,18 @@ _triage_apply_fix() {
             record_signal autofix_rejected "Ralph autofix produced a low-quality diff for $repo" "quality gate: $gate_reason" "inspect the rejected diff; tighten the fix prompt or adjust RALPH_AUTOFIX_MAX_FILES/LINES" "triage,autofix" medium "triage" >/dev/null 2>&1 || true
         _triage_apply_fix_return "$RALPH_TRIAGE_RC_QUALITY_REJECT"; return $?
     }
+    if ! _triage_staged_scope "$work" "$filter_context" "$finding_key"; then
+        log_warning "[$repo] rejecting staged changes outside the authorized scope."
+        _triage_apply_fix_return "$RALPH_TRIAGE_RC_QUALITY_REJECT"; return $?
+    fi
     local cur; cur=$(cd "$work" && git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
-    if ! _triage_safe_push_branch "$cur" "$default_branch"; then
+    if [[ "$cur" != "$branch" ]] || ! _triage_safe_push_branch "$cur" "$default_branch"; then
         log_error "[$repo] refusing to push: '$cur' is not a ralph/fix-*/ralph/mine-fix-* branch off '$default_branch'."
         _triage_apply_fix_return 1; return $?
     fi
     if ! ( cd "$work" \
             && git config user.name "$(_triage_bot_identity name)" && git config user.email "$(_triage_bot_identity email)" \
-            && git add -A && git commit -q -m "$title" \
+            && git commit -q -m "$title" \
             && git push -u origin "$cur" >/dev/null 2>&1 ); then
         log_error "[$repo] commit/push failed."; _triage_apply_fix_return 1; return $?
     fi
@@ -984,7 +1123,9 @@ triage_autofix_ci() {
         base_branch=$(printf '%s' "$run_json" | jq -r '.headBranch // empty' 2>/dev/null || true)
         [[ -z "$run_url" ]] && { log_error "[$repo] run $run_id not found or could not be retrieved."; return 1; }
     else
-        run_json=$(_triage_gh_or_transient "listing failing CI runs" "$repo" gh run list --repo "$repo" --status failure --limit 1 --json databaseId,url,headBranch) || run_rc=$?
+        # Only a failure that is still current — not one a later green run fixed, nor one on a
+        # deleted branch — is worth a model run and a PR.
+        run_json=$(_triage_current_failed_runs "$repo" 1 autofix) || run_rc=$?
         if [[ "$run_rc" -eq 75 ]]; then return 0; elif [[ "$run_rc" -ne 0 ]]; then log_error "[$repo] failed to list failing CI runs: $run_json"; return 1; fi
         run_id=$(printf '%s' "$run_json" | jq -r 'arrays[0].databaseId // empty' 2>/dev/null || true)
         run_url=$(printf '%s' "$run_json" | jq -r 'arrays[0].url // ""' 2>/dev/null || true)
@@ -996,25 +1137,11 @@ triage_autofix_ci() {
     [[ -z "$base_branch" ]] && base_branch="$default_branch"   # fix on the branch that's failing
     branch=$(triage_ci_branch_name "$run_id")
 
-    local prompt="" logs full
-    if [[ "$apply" == "1" ]]; then
-        local logs_rc=0
-        full=$(_triage_gh_or_transient "reading failed CI logs for run $run_id" "$repo" gh run view "$run_id" --repo "$repo" --log-failed) || logs_rc=$?
-        if [[ "$logs_rc" -eq 75 ]]; then return 0; elif [[ "$logs_rc" -ne 0 ]]; then log_error "[$repo] failed to read failing-log output for run $run_id: $full"; return 1; fi
-        logs=$(printf '%s\n' "$full" | grep -iE 'error|failed|cannot|expected|undefined|not found|TS[0-9]{3,}' | grep -vE '^[[:space:]]*$' | tail -n 60)
-        [[ -z "$logs" ]] && logs=$(printf '%s\n' "$full" | tail -n 80)
-        if [[ -z "$logs" ]]; then
-            log_error "[$repo] no failing-log output for run $run_id (expired/permissions?) — can't fix blind."; return 1
-        fi
-        # CI logs are attacker-influenceable (a malicious test can print anything) — fence them.
-        logs=$(_triage_sanitize_untrusted "ci-failure-log" "$logs")
-        prompt=$(printf 'The GitHub Actions CI run %s failed for %s.\n\nKey error lines:\n%s\n\nReproduce and fix this with a MINIMAL change (e.g. a type annotation, an import, or a renamed API) to the files named in the errors. You MAY install dependencies and run the failing check (typecheck/test/lint) to verify your fix actually passes. Do ALL work inside the current directory; do NOT create scratch directories or clones under /tmp (it is a small RAM disk that fills up). %s (Incidental lockfile updates from installing are fine; they are discarded automatically.)' "$run_url" "$repo" "$logs" "$(_triage_workflow_prompt_clause)")
-    fi
-    _triage_apply_fix "$repo" "$base_branch" "$branch" "$prompt" \
+    _triage_apply_fix "$repo" "$base_branch" "$branch" "" \
         "fix: resolve failing CI (run $run_id)" \
         "Automated CI fix from \`ralph triage --fix-ci\` using a local model. Failing run: $run_url
 
-⚠️ Agent-generated — please review before merging." "$apply" "" "ci:$repo"
+⚠️ Agent-generated — please review before merging." "$apply" "" "ci:$repo" "$default_branch" "$run_id" "$run_url"
 }
 
 # Remediate a code-scanning (CodeQL etc.) alert -> PR against the default branch (where the alert's
@@ -1052,21 +1179,31 @@ triage_autofix_security() {
     workflow_context=$(_triage_alert_workflow_context "$alert_json" "$path" 2>/dev/null || true)
     prompt_path="$path"
     workflow_note=""
+    local scope_clause='Fix the vulnerability with a MINIMAL source-code change at that location. Do NOT change dependency versions, lockfiles, or CI/workflow files.'
     if [[ -n "$workflow_context" ]]; then
         workflow_path="${workflow_context#workflow:}"
         prompt_path="$workflow_path"
-        workflow_note=$(printf '\nResolved workflow-backed alert path: %s. Ralph is running in source-only autofix mode, so workflow/CI file edits are discarded unless workflow autofix mode is explicitly enabled.' "$workflow_path")
-        log_warning "[$repo] code-scanning alert #$number appears workflow-backed ($workflow_path); source-only autofix will not open workflow-only PRs."
+        if _triage_workflow_fix_enabled; then
+            # The alert lives in the workflow itself, so that file is the only place the fix can go.
+            # The scope sentence MUST say so: the source-only sentence would tell the agent to leave
+            # the one file it has to change, and the run would end as a no-change diagnostic.
+            workflow_note=$(printf '\nResolved workflow-backed alert path: %s. Workflow autofix mode is enabled, so the fix belongs in that workflow file.' "$workflow_path")
+            scope_clause=$(_triage_security_workflow_clause "$workflow_path")
+            log_info "[$repo] code-scanning alert #$number is workflow-backed ($workflow_path); workflow autofix mode is on."
+        else
+            workflow_note=$(printf '\nResolved workflow-backed alert path: %s. Ralph is running in source-only autofix mode, so workflow/CI file edits are discarded unless workflow autofix mode is explicitly enabled.' "$workflow_path")
+            log_warning "[$repo] code-scanning alert #$number appears workflow-backed ($workflow_path); source-only autofix will not open workflow-only PRs."
+        fi
     fi
     # Alert description/guidance is tool-authored text — fence it before it enters the prompt.
     desc=$(_triage_sanitize_untrusted "scan-description" "$desc")
     help=$(_triage_sanitize_untrusted "scan-guidance" "$help")
-    prompt=$(printf 'GitHub code scanning flagged a %s-severity issue (%s) in %s at %s:%s.\nOriginal alert path: %s:%s.%s\n\nDescription: %s\n\nGuidance: %s\n\nFix the vulnerability with a MINIMAL source-code change at that location. Do NOT change dependency versions, lockfiles, or CI/workflow files.' "$sev" "$rule" "$repo" "$prompt_path" "$line" "$path" "$line" "$workflow_note" "$desc" "$help")
+    prompt=$(printf 'GitHub code scanning flagged a %s-severity issue (%s) in %s at %s:%s.\nOriginal alert path: %s:%s.%s\n\nDescription: %s\n\nGuidance: %s\n\n%s' "$sev" "$rule" "$repo" "$prompt_path" "$line" "$path" "$line" "$workflow_note" "$desc" "$help" "$scope_clause")
     _triage_apply_fix "$repo" "$default_branch" "$branch" "$prompt" \
         "fix(security): $rule ($sev) in $path" \
         "Automated remediation of code-scanning alert #$number ($rule, $sev) at \`$path:$line\` by \`ralph triage --fix-security\`.
 
-⚠️ Agent-generated security fix — review carefully before merging." "$apply" "$workflow_context" "sec:$number"
+⚠️ Agent-generated security fix — review carefully before merging." "$apply" "$workflow_context" "sec:$number" "$default_branch"
 }
 
 # Parse the GraphQL reviewThreads payload -> TSV of UNRESOLVED threads: id\tauthor\tpath\tline\tbody.
@@ -1139,7 +1276,7 @@ triage_resolve_reviews() {
         && git checkout -- package.json package-lock.json yarn.lock pnpm-lock.yaml bun.lock 2>/dev/null; \
         git clean -f -- package-lock.json yarn.lock pnpm-lock.yaml bun.lock 2>/dev/null; \
         git checkout -- .github 2>/dev/null; git clean -fd -- .github 2>/dev/null ) || true
-    _triage_strip_self_control_surface "$work" "$repo"
+    _triage_strip_self_control_surface "$work" "$repo" || return 1
     if [[ -z "$(cd "$work" && git status --porcelain 2>/dev/null)" ]]; then
         log_warning "[$repo#$pr] agent produced no changes — conversations left OPEN (not resolved)."
         return 0
@@ -1458,56 +1595,79 @@ triage_tidy_issue() {
     return 0
 }
 
-# Run FN(target [, extra args]) for each entry in the caller's `targets` array with bounded
-# concurrency (RALPH_TRIAGE_CONCURRENCY, default 1 = sequential/unchanged). Parallel runs
-# capture each target's combined output to a temp file and flush it in TARGET ORDER, so a
-# patrol log stays readable and deterministic. Bash 3.2 safe (no `wait -n`). NOTE: with
-# concurrency > 1 the code-changing modes clone + run agents concurrently — opt in knowingly.
+# Process one result in the parent, in completion order. Once open, stop
+# admission and drain only the workers already in flight.
+_triage_breaker_open() {
+    if [[ "$1" -ne "${RALPH_TRIAGE_RC_PROVIDER_FAILURE:-69}" ]]; then
+        consecutive=0
+        return 1
+    fi
+    consecutive=$((consecutive + 1))
+    [[ "$consecutive" -ge "$threshold" ]] || return 1
+    log_error "autofix circuit-breaker: $consecutive consecutive provider failures. Skipping remaining autofix targets this run."
+    declare -F record_signal >/dev/null 2>&1 && \
+        record_signal autofix_circuit_open "autofix circuit-breaker tripped after $consecutive consecutive provider failures" "the agent provider failed to produce a usable result on $consecutive repos in a row" "inspect the provider/environment (scratch filesystem, auth, connectivity) before the next run" "triage,autofix" high "triage" >/dev/null 2>&1 || true
+    return 0
+}
+
+# Wait only for this pool's children. Bash 4 lacks wait -n -p, so poll
+# outstanding PIDs there and always recover the actual status with wait.
+_triage_wait_one() {
+    local pid rc=0
+    if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+        wait -n -p pid "$@" 2>/dev/null || rc=$?
+        if [[ -n "${pid:-}" ]]; then
+            unset "workers[$pid]"
+            return "$rc"
+        fi
+    fi
+    while :; do
+        for pid in "$@"; do
+            if ! kill -0 "$pid" 2>/dev/null; then
+                unset "workers[$pid]"
+                wait "$pid" 2>/dev/null
+                return $?
+            fi
+        done
+        sleep 0.05
+    done
+}
+
+# Run FN(target [, extra args]). Preserve target order in log output while
+# admitting new work as soon as a slot frees up.
 _triage_map_targets() {
     local fn="$1"; shift
-    local -a extra=("$@")
-    local conc="${RALPH_TRIAGE_CONCURRENCY:-1}"
-    [[ "$conc" =~ ^[0-9]+$ && "$conc" -ge 1 ]] || conc=1
-    local r
-    if [[ "$conc" -eq 1 ]]; then
-        local _consec=0 _rc _thr="${RALPH_AUTOFIX_BREAKER_THRESHOLD:-3}"
-        [[ "$_thr" =~ ^[0-9]+$ && "$_thr" -ge 1 ]] || _thr=3
+    local conc="${RALPH_TRIAGE_CONCURRENCY:-1}" threshold="${RALPH_AUTOFIX_BREAKER_THRESHOLD:-3}"
+    local consecutive=0 rc r tmpdir i=0 of
+    [[ "$conc" =~ ^[1-9][0-9]*$ ]] || conc=1
+    [[ "$threshold" =~ ^[1-9][0-9]*$ ]] || threshold=3
+    if [[ "$conc" -eq 1 ]] || ! tmpdir=$(mktemp -d 2>/dev/null); then
         for r in "${targets[@]}"; do
-            _rc=0
-            "$fn" "$r" ${extra[@]+"${extra[@]}"} || _rc=$?
-            if [[ "$_rc" -eq "${RALPH_TRIAGE_RC_PROVIDER_FAILURE:-69}" ]]; then
-                _consec=$((_consec + 1))
-                if [[ "$_consec" -ge "$_thr" ]]; then
-                    log_error "autofix circuit-breaker: $_consec consecutive provider failures — likely environmental (e.g. exhausted scratch fs, auth, connectivity), not a per-repo bug. Skipping remaining autofix targets this run."
-                    declare -F record_signal >/dev/null 2>&1 && \
-                        record_signal autofix_circuit_open "autofix circuit-breaker tripped after $_consec consecutive provider failures" "the agent provider failed to produce a usable result on $_consec repos in a row" "inspect the provider/environment (scratch filesystem, auth, connectivity) before the next run" "triage,autofix" high "triage" >/dev/null 2>&1 || true
-                    break
-                fi
-            else
-                _consec=0
-            fi
+            rc=0
+            "$fn" "$r" "$@" || rc=$?
+            if _triage_breaker_open "$rc"; then break; fi
         done
         return 0
     fi
-    local tmpdir
-    if ! tmpdir=$(mktemp -d 2>/dev/null); then
-        for r in "${targets[@]}"; do "$fn" "$r" ${extra[@]+"${extra[@]}"} || true; done
-        return 0
-    fi
-    local -a outs=() pids=()
-    local i=0 of
+    local -a outs=()
+    local -A workers=()
     for r in "${targets[@]}"; do
         of="$tmpdir/$i.out"; outs+=("$of")
-        ( "$fn" "$r" ${extra[@]+"${extra[@]}"} >"$of" 2>&1 || true ) &
-        pids+=("$!")
+        ( rc=0; "$fn" "$r" "$@" || rc=$?; exit "$rc" ) >"$of" 2>&1 &
+        workers[$!]=1
         i=$((i + 1))
-        if [[ "${#pids[@]}" -ge "$conc" ]]; then
-            wait "${pids[0]}" 2>/dev/null || true
-            pids=("${pids[@]:1}")
+        if [[ "${#workers[@]}" -ge "$conc" ]]; then
+            rc=0
+            _triage_wait_one "${!workers[@]}" || rc=$?
+            if _triage_breaker_open "$rc"; then break; fi
         fi
     done
-    wait 2>/dev/null || true
-    for of in ${outs[@]+"${outs[@]}"}; do [[ -f "$of" ]] && cat "$of"; done
+    while [[ "${#workers[@]}" -gt 0 ]]; do
+        rc=0
+        _triage_wait_one "${!workers[@]}" || rc=$?
+        if [[ "$consecutive" -lt "$threshold" ]]; then _triage_breaker_open "$rc" || true; fi
+    done
+    for of in "${outs[@]}"; do [[ -f "$of" ]] && cat "$of"; done
     rm -rf "$tmpdir" 2>/dev/null || true
     return 0
 }
@@ -1573,46 +1733,45 @@ handle_triage_command() {
         return 0
     fi
     log_info "Triaging ${#targets[@]} repo(s), read-only: ${targets[*]}"
-    local all repo scan_rc=0 incomplete=0 current_keys=""
-    all=$(mktemp)
-    current_keys=$(mktemp)
+    local all repo scan_rc incomplete=0 cat type
+    local -a _TRIAGE_COMPLETE_FEEDS=()
+    local -A covered=() observed=()
+    all=$(mktemp) || return 1
     for repo in "${targets[@]}"; do
         scan_rc=0
+        _TRIAGE_COMPLETE_FEEDS=()
         triage_scan_repo "$repo" >> "$all" || scan_rc=$?
-        [[ "$scan_rc" -eq 75 ]] && incomplete=1
-    done
-    # NB: `grep -c` PRINTS 0 and EXITS 1 on no matches, so `|| echo 0` would yield "0\n0" and
-    # break the arithmetic below — count lines with wc instead.
-    local count; count=$(wc -l < "$all" 2>/dev/null | tr -d ' '); count=${count:-0}
-    if [[ "$count" -eq 0 ]]; then
-        log_success "Triage clean: no failing CI or open security alerts across ${#targets[@]} repo(s)."
-        if [[ "$incomplete" == "0" ]]; then
-            _triage_reconcile_signals "$current_keys" "${targets[@]}"
+        if [[ "$scan_rc" -ne 0 ]]; then
+            incomplete=1
+            log_warning "[$repo] Skipping triage signal reconciliation for incomplete feeds."
         else
-            log_warning "Skipping triage signal reconciliation because at least one repo scan was incomplete."
+            _TRIAGE_COMPLETE_FEEDS=(ci dependabot code-scan secret)
         fi
-        rm -f "$all" "$current_keys"; return 0
-    fi
-    echo
-    log_warning "Found $count item(s) needing attention:"
-    _triage_report "$all"
-    echo
-    # Compound: record each finding as a deduped signal (frequency climbs if it recurs).
-    local sev repo2 cat summary url key
-    while IFS=$'\t' read -r sev repo2 cat summary url; do
-        [[ -z "$repo2" ]] && continue
-        key=$(_triage_signal_key "$sev" "$repo2" "$cat" "$summary" "$url" 2>/dev/null || true)
-        if [[ -n "${key:-}" ]]; then
-            printf '%s\n' "$key" >> "$current_keys"
+        for cat in "${_TRIAGE_COMPLETE_FEEDS[@]}"; do
+            type=$(_triage_signal_type "$cat" "$repo")
+            covered["$type $cat finding in $repo"]=1
+        done
+    done
+    local count; count=$(wc -l < "$all" | tr -d ' ')
+    if [[ "$count" -eq 0 ]]; then
+        if [[ "$incomplete" -eq 0 ]]; then
+            log_success "Triage clean: no failing CI or open security alerts across ${#targets[@]} repo(s)."
+        else
+            log_warning "No findings observed in the available data. Scan incomplete."
         fi
-        record_signal "$(_triage_signal_type "$cat" "$repo2")" "$cat finding in $repo2" "$summary${url:+ ($url)}" "review and resolve: $summary" "triage" "$sev" >/dev/null 2>&1 || true
-    done < "$all"
-    if [[ "$incomplete" == "0" ]]; then
-        _triage_reconcile_signals "$current_keys" "${targets[@]}"
     else
-        log_warning "Skipping triage signal reconciliation because at least one repo scan was incomplete."
+        log_warning "Found $count item(s) needing attention:"
+        _triage_report "$all"
     fi
-    rm -f "$all" "$current_keys"
-    log_info "Recorded findings as signals (see 'ralph signal ls'). Autofix→PR / suggest modes are opt-in (coming next)."
+    # Compute each key once. Never resolve against an incomplete key set.
+    local sev repo2 summary url key keys_ok=1
+    while IFS=$'\t' read -r sev repo2 cat summary url; do
+        [[ -n "$repo2" ]] || { keys_ok=0; continue; }
+        key=$(record_signal "$(_triage_signal_type "$cat" "$repo2")" "$cat finding in $repo2" "$summary${url:+ ($url)}" "review and resolve: $summary" "triage" "$sev" 2>/dev/null) || keys_ok=0
+        if [[ "$key" =~ ^[a-z0-9-]+$ ]]; then observed["$key"]=1; else keys_ok=0; fi
+    done < "$all"
+    rm -f "$all"
+    if [[ "$keys_ok" -eq 1 ]]; then _triage_reconcile_signals; fi
+    if [[ "$count" -gt 0 ]]; then log_info "Recorded findings as signals (see 'ralph signal ls')."; fi
     return 0
 }
