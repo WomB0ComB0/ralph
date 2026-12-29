@@ -396,6 +396,17 @@ listing is unavailable or reaches 100 entries. In that case unresolved branch na
 candidates. Only complete feeds can resolve old signals. If any feed is incomplete, including
 after an API or permission error, `--suggest --apply` leaves that repository’s digest untouched.
 
+A busy repository fills the CI window on every scan, so its CI feed is never complete. Ralph
+still resolves a recorded CI finding when the scan proves it stale:
+- its run later passed on re-run;
+- a newer completed run of the same workflow on the same branch passed;
+- a newer failing run of that workflow on that branch is reported in this scan;
+- a complete branch listing no longer contains its branch.
+
+Every other CI finding stays open. That includes a current failure beyond the display limit and
+an old failure on a quiet branch. A recorded run older than the window costs one API lookup,
+at most `RALPH_TRIAGE_CI_LOOKUPS` per repository per scan.
+
 **Workflow autofix (opt-in, off by default).** By default, changes under `.github/` are excluded.
 Use `--allow-workflow-fix` or `RALPH_TRIAGE_ALLOW_WORKFLOW=1` to allow workflow fixes.
 
@@ -696,6 +707,7 @@ Common environment variables:
 | `RALPH_TRIAGE_WORKDIR_TTL_HOURS` | Age past which an orphaned autofix clone workspace is reclaimed, default `6`. Triage sweeps `RALPH_TRIAGE_WORKDIR` at startup because the per-run cleanup trap cannot fire when a patrol is SIGKILLed (reboot, OOM), leaving tens of MB per clone behind. Only `tmp.*` directories directly under the base are removed, and only past the TTL, so a concurrent triage is never disturbed. |
 | `RALPH_TRIAGE_ALLOW_WORKFLOW` | Set to `1`/`true`/`yes`/`on` (or pass `--allow-workflow-fix`) to let autofix edit `.github/workflows/`. **Default off** — autofix is otherwise source-only. See [workflow autofix](#cross-repo-github-triage). Ralph's own `.github/` is stripped regardless. |
 | `RALPH_TRIAGE_CI_WINDOW` | Recent runs per repository (default `100`). The latest completed success or failure per workflow ID and branch decides which failures are current. `RALPH_TRIAGE_CI_LIMIT` defaults to `5` displayed failures. Raise the window to check more history. |
+| `RALPH_TRIAGE_CI_LOOKUPS` | Run lookups per repository per scan (default `25`) for recorded CI findings whose run is older than the window. Each lookup checks whether a newer run superseded the finding. Checks past the cap wait for the next scan. |
 | `RALPH_TRIAGE_EXPECT_DISABLED_ISSUES_REPOS` | Optional comma/space/newline-separated `owner/repo` list whose disabled GitHub Issues setting is expected, such as public forks; `--suggest --apply` logs an info skip instead of a warning for those repos. |
 | `RALPH_ORG_CODE_WRITE_TARGETS` | Patrol intersects this list with discovered targets for both code-changing apply and PR verification. That scope overrides inherited `RALPH_TARGETS`. An empty intersection skips both actions and memory sync. |
 | `RALPH_ORG_LOG_RETENTION` | Number of `scripts/org-patrol` logs to keep per org, default `48`; set `0` to keep all logs. |
