@@ -2066,6 +2066,7 @@ execute_iteration() {
         fi
     fi
     LAST_VERIFY_OK="$verify_ok"; export LAST_VERIFY_OK
+    _RALPH_HARNESS_VERIFY=$verify_ok
 
     # Analyze project changes
     local project_hash_after
@@ -2440,6 +2441,8 @@ main() {
     export PREVIOUS_LOG_HASH=""
     export NEXT_INSTRUCTION=""
     export LAST_VERIFY_OK=false
+    # LAST_VERIFY_OK starts false for the completion gate. No check has run yet.
+    local _RALPH_HARNESS_VERIFY=unknown _RALPH_LAST_INPUT_TOKENS=0
     # Aggregate run budget accounting (per invocation; a --resume run starts a
     # fresh token/time budget). Consumed by the FinOps ceiling check below.
     export RUN_TOKENS_TOTAL=0

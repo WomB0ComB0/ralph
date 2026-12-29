@@ -52,6 +52,7 @@ print("hidden-answer" if correct else "incorrect")
 PY
 cat > "$work/bin/curl" <<'BASH'
 #!/bin/bash
+if [[ -f "$HOME/offline" ]]; then exit 1; fi
 printf '%s\n' "$@" >> "$HOME/sync"
 printf '{"status":"ingested"}\n200'
 BASH
@@ -126,6 +127,8 @@ suite.write_text(json.dumps(cases + [cases[0]]))
 evaluate(fail=True)
 suite.write_text(json.dumps(cases[:2]))
 evaluate(fail=True)
+suite.write_text(json.dumps(cases[:-1]+[dict(cases[-1],input="\x01"*1500)]))
+evaluate(fail=True)
 check(not (home/'calls').exists(), 'reject before container start')
 suite.write_text(json.dumps(cases))
 for mode in ('fail','oversize'):
@@ -141,6 +144,13 @@ calls = [json.loads(s) for s in (home/'calls').read_text().splitlines()]
 check(len(calls)==20 and all('hidden-answer' not in str(c) for c in calls), 'bounded and blind')
 check(all(c['input'].startswith('v') for c in calls[:12]), 'validation first')
 check(len({c['guidance'] for c in calls[12:]})==2, 'one finalist versus control')
+# A failed skill write must not leave a partially published experiment.
+bad_jq = home.parent/'bin/jq'
+bad_jq.write_text('#!/bin/sh\nexit 1\n')
+bad_jq.chmod(0o700)
+evaluate(fail=True)
+bad_jq.unlink()
+check(cli('status')==[], 'failed staging is atomic')
 result = evaluate()
 rid = result['receipt']
 check(len(rid)==64 and result['eligible'], 'staged receipt')
@@ -166,6 +176,19 @@ cli('rollback',rid,fail=True)
 cli('rollback',rid,'--apply')
 check(cli('plan','--trigger','verify_fail')==base, 'rollback restores base')
 cli('promote',rid,'--apply',future=True,fail=True)
+# Re-evaluate after withdrawal and exercise a failed optional sync.
+(home/'offline').touch()
+again = evaluate()['receipt']
+second = cli('promote', again, '--apply', '--sync', future=True, env={'SYNAPSE_TENANT':'demo'})
+check(second['status']=='approved' and second['sync']=='failed', 'remote outage does not undo approval')
+check(cli('plan','--trigger','verify_fail')['trace']['receipt']==again, 'new receipt attached')
+damaged = next(state.rglob('harness-'+again+'.json')).parent.parent/'evidence.json'
+damaged.write_text('{"trigger":"SENSITIVE"}')
+check(cli('plan','--trigger','verify_fail')==base, 'changed evidence disabled')
+bad = [d for d in cli('status') if d['receipt']==again][0]
+check(bad['status']=='invalid' and bad['selected_for']==['verify_fail'], 'corrupt receipt is isolated')
+check(cli('rollback',again,'--apply')['status']=='detached','withdraw stale policy without trusting it')
+check(evaluate()['eligible'], 'stale pointer no longer blocks a replacement')
 check(not Path('UNTRUSTED').exists(), 'no untrusted writes')
 print(f'TOTAL: {ok} passed, 0 failed')
 PY

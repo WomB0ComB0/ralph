@@ -12,7 +12,7 @@ import stat
 import subprocess
 import time
 
-from harness import CATALOG, ROUTES, choices, compose, digest, encode, need, plan
+from harness import CATALOG, ROUTES, choices, compose, digest, need, plan
 
 MAX_OUTPUT = 65536
 PER_TRIAL = 30
@@ -56,6 +56,12 @@ def cases(path):
     return groups
 
 
+def wire(body):
+    payload = (json.dumps(body, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+    need(len(payload) <= 4096, "case exceeds wire budget")
+    return payload
+
+
 def execute(image, body, deadline):
     """Pass only a small request on stdin. No project mounts, secrets or grader."""
     name = "ralph-eval-" + secrets.token_hex(16)
@@ -71,8 +77,7 @@ def execute(image, body, deadline):
         complete = False
         try:
             # Both directions are bounded, even if the image never reads stdin.
-            payload = (encode(body) + "\n").encode()
-            need(len(payload) <= 4096, "case exceeds wire budget")
+            payload = wire(body)
             os.set_blocking(proc.stdin.fileno(), False)
             need(os.write(proc.stdin.fileno(), payload) == len(payload), "runner did not read input")
             proc.stdin.close()
@@ -149,6 +154,11 @@ def evaluate(trigger, suite, image, runs):
         candidate = compose(trigger, name)["guidance"]
         if candidate != variants["current"]:
             variants[name] = candidate
+    # Reject oversize wire frames before paying for any trials.
+    for rows in groups.values():
+        for row in rows:
+            for guidance in variants.values():
+                wire(dict(input=row["input"], guidance=guidance, trial=2))
     deadline = time.monotonic() + TOTAL_SECONDS
     validation = compare(groups["validation"], variants, image, deadline)
     qualified = [k for k in variants if k != "current" and improves(validation[k])]

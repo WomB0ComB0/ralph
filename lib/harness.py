@@ -13,6 +13,9 @@ if __name__ == "__main__":
 # IDs are stable in the run ledger. Bump a version when its meaning changes.
 # Even an accidental unversioned change invalidates stored experiment digests.
 CATALOG = {
+    "plan-dependencies": (1, "Identify prerequisites and observable acceptance criteria for each independent task. Stay within the planner role."),
+    "test-edges": (1, "Cover the changed behavior and a boundary case. Report reproducible evidence without changing feature code."),
+    "test-first": (1, "Identify an existing test entry point. Capture the failing behavior before implementing the smallest change."),
     "narrow": (1, "Work on one independently verifiable change. Keep unrelated files untouched."),
     "repair": (1, "Prioritize the previously failing check and preserve the original acceptance criteria."),
     "unstick": (1, "Compare the current state with the requested artifact. Identify one missing observable change."),
@@ -26,12 +29,15 @@ CATALOG = {
 # (Always available, specialist challenger). The general challenger is shared.
 ROUTES = {
     "ordinary": ("narrow", None),
+    "planner": ("plan-dependencies", None),
+    "tester": ("test-edges", None),
+    "tested_project": ("test-first", None),
     "verify_fail": ("repair", "reproduce"),
     "stall": ("unstick", "alternative"),
     "no_progress": ("narrow", "artifact"),
     "token_blowup": ("compact", "index"),
 }
-TRIGGERS = tuple(k for k in ROUTES if k != "ordinary")
+TRIGGERS = tuple(k for k, (_, challenger) in ROUTES.items() if challenger)
 LIMIT = 600
 
 
@@ -201,6 +207,13 @@ def main():
         return harness_store.status()
     if args.action == "evaluate":
         import harness_lab
+        import signal
+
+        def stop(*_):
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGHUP, stop)
         matches = [r for r in proposals(metrics()) if r["trigger"] == args.trigger]
         need(matches, "requires a recurring failure in two distinct runs")
         report = harness_lab.evaluate(args.trigger, args.suite, args.image, matches[0]["runs"])
@@ -215,7 +228,10 @@ if __name__ == "__main__":
         result = main()
         if result is not None:
             print(encode(result))
-    except (OSError, UnicodeError, RecursionError, OverflowError, RuntimeError):
+    except KeyboardInterrupt:
+        print("harness: interrupted", file=sys.stderr)
+        sys.exit(130)
+    except (OSError, UnicodeError, RecursionError, OverflowError, RuntimeError, KeyError, TypeError):
         print("harness: cannot access private state or runner", file=sys.stderr)
         sys.exit(2)
     except ValueError as exc:

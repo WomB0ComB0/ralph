@@ -122,13 +122,33 @@ def verify_report(doc):
          doc.get("eligible") is True and doc.get("trigger") in TRIGGERS and
          doc.get("catalog") == digest([CATALOG, ROUTES]) and
          doc.get("winner") in choices(doc["trigger"]), "incompatible experiment")
+    need("previous" in doc and type(doc.get("image")) is str and re.fullmatch(r"sha256:[a-f0-9]{64}", doc["image"])
+         and type(doc.get("started")) is int and 0 <= doc["started"] <= 2**53
+         and type(doc.get("distinct_runs")) is int and 2 <= doc["distinct_runs"] <= 2000,
+         "invalid experiment")
+    valid_id(doc.get("suite"))
+    if doc.get("previous") is not None:
+        valid_id(doc["previous"])
+    attempts = 0
     for group in ("validation", "holdout"):
         scores = doc.get(group)
-        need(type(scores) is dict, "invalid scores")
-        control, win = scores.get("current"), scores.get(doc["winner"])
-        need(type(control) is dict and type(win) is dict and win["wins"] > 0
-             and win["losses"] == 0 and win["solved"] == control["solved"] + win["wins"]
-             and win["attempts"] == control["attempts"] >= 4, "insufficient evidence")
+        need(type(scores) is dict and {"current", doc["winner"]} <= scores.keys()
+             and scores.keys() <= {"current", *choices(doc["trigger"])} and
+             (group != "holdout" or len(scores) == 2), "invalid scores")
+        control, win = scores["current"], scores[doc["winner"]]
+        need(type(control) is dict and type(control.get("attempts")) is int, "invalid control")
+        for score in scores.values():
+            need(type(score) is dict and set(score) == {
+                "attempts", "solved", "wins", "losses", "total_ms", "p95_ms"} and
+                all(type(v) is int and 0 <= v <= 10**7 for v in score.values()), "invalid counts")
+            n = score["attempts"]
+            need(n % 2 == 0 and 4 <= n <= 20 and score["solved"] <= n//2
+                 and n == control["attempts"] and score["total_ms"] >= score["p95_ms"],
+                 "invalid comparison")
+        attempts += control["attempts"]
+        need(win["wins"] > 0 and win["losses"] == 0 and
+             win["solved"] == control["solved"] + win["wins"], "insufficient evidence")
+    need(attempts <= 24, "experiment over budget")
 
 
 def checked(root, rid):
@@ -156,7 +176,7 @@ def active(trigger):
             doc, skill = checked(root, rid)
             if doc["trigger"] == trigger and skill["status"] == "approved":
                 return dict(winner=doc["winner"], receipt=rid)
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+    except INVALID:
         pass
     return None
 
@@ -169,14 +189,23 @@ def stage(report):
         need(pointer(root, doc["trigger"]) == doc["previous"], "policy changed during experiment")
         need(sum(1 for p in root.iterdir() if len(p.name) == 64) < MAX_RECEIPTS,
              "archive inactive experiments before staging")
-        folder = root/rid
-        folder.mkdir(mode=0o700)
-        private(folder/"skills", True)
-        write(folder/"evidence.json", doc)
-        bridge(folder, "stage", rid, doc["trigger"], CATALOG[doc["winner"]][1])
-        _, skill = checked(root, rid)
-        need(skill["status"] == "candidate", "candidate staging failed")
+        # Publish the two files together. An interrupted bridge leaves no visible receipt.
+        with tempfile.TemporaryDirectory(dir=root, prefix=".stage-") as scratch:
+            folder = private(Path(scratch)/rid, True)
+            private(folder/"skills", True)
+            write(folder/"evidence.json", doc)
+            bridge(folder, "stage", rid, doc["trigger"], CATALOG[doc["winner"]][1])
+            _, skill = checked(Path(scratch), rid)
+            need(skill["status"] == "candidate", "candidate staging failed")
+            folder.rename(root/rid)
     return rid
+
+
+INVALID = (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError)
+
+
+def selected(root):
+    return {t: pointer(root, t) for t in TRIGGERS}
 
 
 def status():
@@ -185,13 +214,19 @@ def status():
     except FileNotFoundError:
         return []
     result = []
-    for folder in sorted(root.iterdir()):
-        if not re.fullmatch("[0-9a-f]{64}", folder.name):
-            continue
-        doc, skill = checked(root, folder.name)
-        result.append(dict(doc, receipt=folder.name, status=skill["status"],
-                           eligible_after=doc["started"]+PROBATION,
-                           active=pointer(root, doc["trigger"]) == folder.name))
+    current = selected(root)
+    ids = {p.name for p in root.iterdir() if re.fullmatch("[0-9a-f]{64}", p.name)}
+    ids.update(rid for rid in current.values() if rid)
+    for rid in sorted(ids):
+        try:
+            doc, skill = checked(root, rid)
+            result.append(dict(doc, receipt=rid, status=skill["status"],
+                               eligible_after=doc["started"]+PROBATION,
+                               active=current[doc["trigger"]] == rid and skill["status"] == "approved"))
+        except INVALID:
+            # Even a missing or obsolete experiment can be explicitly detached by ID.
+            result.append(dict(receipt=rid, status="invalid", active=False,
+                               selected_for=[t for t, value in current.items() if value == rid]))
     return result
 
 
@@ -217,31 +252,47 @@ def sync(folder, rid, doc, status):
 def change(rid, action, send):
     valid_id(rid)
     with locked() as root:
-        doc, skill = checked(root, rid)
+        try:
+            doc, skill = checked(root, rid)
+        except INVALID:
+            # Never derive a pathname or replacement from corrupt evidence.
+            need(action == "rollback", "cannot approve an invalid experiment")
+            matches = [t for t, current in selected(root).items() if current == rid]
+            need(len(matches) == 1, "not active")
+            (root/(matches[0]+".json")).unlink()
+            return {"receipt": rid, "status": "detached", "sync": "skipped"}
         trigger = doc["trigger"]
         current = pointer(root, trigger)
         path = root/(trigger+".json")
         folder = root/rid
         if action == "promote":
-            need(current == doc["previous"], "stale baseline")
-            need(skill["status"] == "candidate" and time.time() >= doc["started"]+PROBATION,
+            need(current == doc["previous"] and (not current or active(trigger)), "stale baseline")
+            need(skill["status"] in ("candidate", "approved") and time.time() >= doc["started"]+PROBATION,
                  "candidate must survive three days of probation")
-            bridge(folder, "approve", rid)
-            _, skill = checked(root, rid)
+            if skill["status"] == "candidate":
+                bridge(folder, "approve", rid)
+                _, skill = checked(root, rid)
+            # A retry after an interrupted approval may only finish the same transition.
             need(skill["status"] == "approved", "approval failed")
             write(path, {"receipt": rid})
         else:
-            need(current == rid and skill["status"] == "approved", "not active")
+            need(current == rid and skill["status"] in ("approved", "rejected"), "not active")
+            if skill["status"] == "approved":
+                bridge(folder, "reject", rid)
+                _, skill = checked(root, rid)
+            need(skill["status"] == "rejected", "withdrawal failed")
             previous = doc["previous"]
             if previous:
-                prior, prev_skill = checked(root, previous)
-                need(prior["trigger"] == trigger and prev_skill["status"] == "approved",
-                     "prior policy unavailable")
+                try:
+                    prior, prev_skill = checked(root, previous)
+                    if prior["trigger"] != trigger or prev_skill["status"] != "approved":
+                        previous = None
+                except INVALID:
+                    previous = None
+            if previous:
                 write(path, {"receipt": previous})
             else:
                 path.unlink()
-            bridge(folder, "reject", rid)
-            _, skill = checked(root, rid)
         result = {"receipt": rid, "status": skill["status"]}
         if send:
             result["sync"] = sync(folder, rid, doc, skill["status"])

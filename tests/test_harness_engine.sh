@@ -47,19 +47,43 @@ rc=0
 execute_iteration 1 || rc=$?
 check test "$rc" = 1
 check grep -q '<harness_guidance>' captured
-check grep -qx '<quality_rubric>' captured
-check grep -q '^QUALITY-TEXT$' captured
-check grep -q '^PROJECT-TEXT$' captured
+check test "$(grep -A1 '^<quality_rubric>$' captured | tail -1)" = QUALITY-TEXT
+check test "$(grep -A1 '^<project_instructions>$' captured | tail -1)" = PROJECT-TEXT
 check test "$LAST_VERIFY_OK" = false
 check grep -q 'completion is BLOCKED' <<< "$NEXT_INSTRUCTION"
-check jq -e '.harness.trigger=="verify_fail" and (.harness.components|length)>0 and .tokens==42 and .verify_ok==false' "$METRICS_FILE"
+check jq -e '.harness.trigger=="ordinary" and (.harness.components|length)>0 and .tokens==42 and .verify_ok==false' "$METRICS_FILE"
 check jq -e '.harness.mode=="adaptive" and .outcome=="verification_failed"' run/steps/iter-1/provider-summary.json
 answer=failure
-parse_arguments --harness=fast
 rc=0
 execute_iteration 2 || rc=$?
 check test "$rc" = 2
-check jq -e '.outcome=="provider_failure" and .harness.mode=="fast" and .harness.components==[]' run/steps/iter-2/provider-summary.json
+check jq -e '.outcome=="provider_failure" and .harness.trigger=="verify_fail" and .harness.components[0].id=="repair"' run/steps/iter-2/provider-summary.json
+check grep -q 'previously failing check' captured
+parse_arguments --harness=fast
+rc=0
+execute_iteration 3 || rc=$?
+check test "$rc" = 2
+check jq -e '.outcome=="provider_failure" and .harness.mode=="fast" and .harness.components==[]' run/steps/iter-3/provider-summary.json
 if grep -q 'harness_guidance' captured; then echo 'FAIL: fast prompt changed'; exit 1; fi
+trace=$(METRICS_FILE="$METRICS_FILE" "$SCRIPT_DIR/ralph.sh" harness trace)
+check jq -e '.groups["narrow@1"].verification_failures==1 and .groups["narrow@1"].estimated_input_tokens==42' <<< "$trace"
+parse_arguments --harness adaptive
+user_provided_context=""
+RALPH_ROLE=planner
+_harness_attach
+check jq -e '.trigger=="planner"' <<< "$_harness_trace"
+RALPH_ROLE=engineer
+_RALPH_HARNESS_VERIFY=true
+LAZY_STREAK=3
+_harness_attach
+check jq -e '.trigger=="stall"' <<< "$_harness_trace"
+LAZY_STREAK=0
+_RALPH_LAST_INPUT_TOKENS=18000
+_harness_attach
+check jq -e '.trigger=="token_blowup"' <<< "$_harness_trace"
+_RALPH_LAST_INPUT_TOKENS=42
+mkdir tests
+_harness_attach
+check jq -e '.trigger=="tested_project"' <<< "$_harness_trace"
 if (parse_arguments --harness unsafe); then echo 'FAIL: unknown mode accepted'; exit 1; fi
 echo "TOTAL: $pass passed, 0 failed"

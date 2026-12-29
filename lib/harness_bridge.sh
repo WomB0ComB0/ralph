@@ -30,6 +30,7 @@ case "$1" in
     sync)
         source "$root/synapse.sh"
         source "$root/memory.sh"
+        curl() { command curl -q --max-filesize 131072 "$@"; }
         _memory_ingest_one "$3" "$theme"
         ;;
     *) exit 2 ;;
