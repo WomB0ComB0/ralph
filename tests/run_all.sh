@@ -29,6 +29,7 @@ run() {
 
 echo "Ralph test suites:"
 run harness  "$DIR/test_harness.sh"
+run efficiency "$DIR/test_efficiency.sh"
 run harness-loop "$DIR/test_harness_engine.sh"
 run now      "$DIR/test_now_tier.sh"
 run next     "$DIR/test_next_tier.sh"

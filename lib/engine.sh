@@ -892,7 +892,7 @@ _ai_idle_probe_interval_secs() {
 _file_size_bytes() {
     local file="$1"
     [[ -f "$file" ]] || { echo 0; return 0; }
-    wc -c < "$file" 2>/dev/null | tr -d '[:space:]' || echo 0
+    wc -c < "$file" 2>/dev/null || echo 0
 }
 
 _ai_quiescence_verify_available() {
@@ -906,34 +906,42 @@ _ai_quiescence_verify_available() {
 }
 
 _project_progress_fingerprint() {
-    if declare -F compute_project_hash >/dev/null 2>&1; then
-        compute_project_hash 2>/dev/null && return 0
+    local project_dir="${PROJECT_DIR:-.}" fp name
+    local -a excluded=() prune=()
+    mapfile -t excluded < <(hash_exclude_names)
+    excluded+=(.ralph)
+    for name in "${excluded[@]}"; do
+        (( ${#prune[@]} == 0 )) || prune+=(-o)
+        prune+=(-name "$name")
+    done
+    # Liveness hint only. GNU find streams path and high-resolution
+    # metadata directly into a digest. No sorting, file reads or shared cache.
+    if fp=$(set -o pipefail
+        find "$project_dir" -type d \( "${prune[@]}" \) -prune -o \
+            \( -type f -o -type l \) -printf '%p\0%i %s %T@ %C@\0' 2>/dev/null |
+            md5sum_wrapper 2>/dev/null
+    ) && [[ -n "$fp" ]]; then
+        printf '%s\n' "${fp%% *}"
+        return 0
     fi
-    local project_dir="${PROJECT_DIR:-.}"
-    # Portable, pruned fallback. `find -printf` is a GNU extension that fails silently on
-    # macOS/BSD (yielding an empty, useless fingerprint), and an un-pruned walk over
-    # node_modules/target/dist on every ~2s probe is very expensive. Prefer python3: it is
-    # cross-platform, prunes heavy dirs, and hashes size+mtime so edits are detected. The
-    # project path is passed as argv (not interpolated) so unusual paths can't break it.
-    local fp
+    # BSD find lacks -printf. Keep the same pruning and timestamp precision.
     if command -v python3 >/dev/null 2>&1; then
-        fp=$(python3 - "$project_dir" <<'PY' 2>/dev/null
+        fp=$(python3 -ISB - "$project_dir" "${excluded[@]}" <<'PY' 2>/dev/null
 import hashlib, os, sys
 root = sys.argv[1]
-exclude = {".git", ".ralph", "node_modules", "target", "dist", "build",
-           "venv", ".venv", ".cache", ".next", ".mypy_cache", ".pytest_cache", "__pycache__"}
+exclude = set(sys.argv[2:])
 entries = []
 for dirpath, dirnames, filenames in os.walk(root):
     dirnames[:] = [d for d in dirnames if d not in exclude]
     for name in filenames:
         p = os.path.join(dirpath, name)
         try:
-            st = os.stat(p)
+            st = os.lstat(p)
         except OSError:
             continue
-        entries.append(f"{os.path.relpath(p, root)}\t{st.st_size}\t{int(st.st_mtime)}")
+        entries.append((os.path.relpath(p, root), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
 entries.sort()
-print(hashlib.md5("\n".join(entries).encode("utf-8", "surrogatepass")).hexdigest())
+print(hashlib.sha256(repr(entries).encode()).hexdigest())
 PY
 )
         if [[ -n "$fp" ]]; then
@@ -1257,6 +1265,11 @@ run_ai_tool() {
     if [[ "$idle_timeout" -gt 0 ]]; then
         idle_last_hash=$(_project_progress_fingerprint 2>/dev/null || echo unknown)
     fi
+    # Include setup time even for a disabled per-tool timeout.
+    if (( ${_RALPH_RUN_DEADLINE:-0} > 0 && SECONDS >= _RALPH_RUN_DEADLINE )); then
+        _RALPH_BUDGET_REASON="time budget exhausted before launch"
+        return 124
+    fi
 
     # The tracked PID is a supervisor outside a new child session/process group. It owns
     # stdout/stderr capture, so no pipeline process can obscure provider ownership.
@@ -1332,10 +1345,17 @@ run_ai_tool() {
 
     while kill -0 $pid 2>/dev/null; do
         _run_manifest_heartbeat_safe provider_execution "${_RALPH_CURRENT_ITERATION:-$iteration}" 0
-        if [[ "$_dur" -gt 0 && $((SECONDS - started_at)) -ge "$_dur" ]]; then
+        if (( (${_RALPH_RUN_DEADLINE:-0} > 0 && SECONDS >= _RALPH_RUN_DEADLINE) ||
+              (_dur > 0 && SECONDS - started_at >= _dur) )); then
             timed_out=1
-            log_warning "AI tool exceeded RALPH_TOOL_TIMEOUT=${_dur}s; terminating process boundary"
-            printf 'AI tool exceeded RALPH_TOOL_TIMEOUT=%ss; terminating process boundary\n' "$_dur" >>"$log_file"
+            if (( ${_RALPH_RUN_DEADLINE:-0} > 0 && SECONDS >= _RALPH_RUN_DEADLINE )); then
+                _RALPH_BUDGET_REASON="time budget exhausted during provider execution"
+                log_warning "$_RALPH_BUDGET_REASON"
+                printf '%s\n' "$_RALPH_BUDGET_REASON" >>"$log_file"
+            else
+                log_warning "AI tool exceeded RALPH_TOOL_TIMEOUT=${_dur}s; terminating process boundary"
+                printf 'AI tool exceeded RALPH_TOOL_TIMEOUT=%ss; terminating process boundary\n' "$_dur" >>"$log_file"
+            fi
             if declare -F terminate_owned_process >/dev/null 2>&1; then
                 terminate_owned_process "$pid" provider timeout
                 cleanup_recorded=1
@@ -1353,12 +1373,18 @@ run_ai_tool() {
             idle_last_probe=$SECONDS
             idle_cur_out_size=$(_file_size_bytes "$output_file")
             idle_cur_log_size=$(_file_size_bytes "$log_file")
-            idle_cur_hash=$(_project_progress_fingerprint 2>/dev/null || echo unknown)
+            # Defer tree inspection while output proves the provider is active.
+            idle_cur_hash=$idle_last_hash
+            if [[ "$idle_cur_out_size" == "$idle_last_out_size" && "$idle_cur_log_size" == "$idle_last_log_size" ]]; then
+                idle_cur_hash=$(_project_progress_fingerprint 2>/dev/null || echo unknown)
+            fi
 
             log_debug "quiescence probe: out=$idle_cur_out_size log=$idle_cur_log_size changed=$idle_project_changed armed=$idle_armed idle_for=$((SECONDS - idle_last_activity))s"
             if [[ "$idle_cur_out_size" != "$idle_last_out_size" || "$idle_cur_log_size" != "$idle_last_log_size" || "$idle_cur_hash" != "$idle_last_hash" ]]; then
                 idle_last_activity=$SECONDS
-                [[ "$idle_cur_hash" != "$idle_last_hash" ]] && idle_project_changed=1
+                if [[ "$idle_cur_hash" != "$idle_last_hash" && "$idle_last_hash" != unknown && "$idle_cur_hash" != unknown ]]; then
+                    idle_project_changed=1
+                fi
                 idle_last_out_size="$idle_cur_out_size"
                 idle_last_log_size="$idle_cur_log_size"
                 idle_last_hash="$idle_cur_hash"
@@ -1388,8 +1414,10 @@ run_ai_tool() {
             fi
         fi
 
-        render_status_bar "$iteration" "$MAX_ITERATIONS" "$i"
-        i=$(( (i+1) % 10 ))
+        if [[ -t 1 ]]; then
+            render_status_bar "$iteration" "$MAX_ITERATIONS" "$i"
+            i=$(( (i+1) % 10 ))
+        fi
         sleep 0.1
     done
 
@@ -1421,7 +1449,7 @@ run_ai_tool() {
     fi
 
     # Clear line and show final success/fail
-    printf "\r\033[K"
+    [[ ! -t 1 ]] || printf "\r\033[K"
 
     if [[ $exit_code -eq 0 ]]; then
         log_success "Iteration $iteration: AI Response Received"
@@ -1469,7 +1497,7 @@ _iteration_provider_operator_action() {
 
 _write_iteration_provider_summary_json() {
     local step_dir="$1" iteration_num="$2" outcome="$3" reason="$4" output_file="$5" log_file="$6" changed_json="${7:-false}" verify_json="${8:-true}" latency="${9:-0}" tokens="${10:-0}"
-    local out="$step_dir/provider-summary.json" generated_at action max_lines output_lines log_lines output_tail log_tail combined signals_json remote_json=false
+    local out="$step_dir/provider-summary.json" generated_at action max_lines output_lines log_lines output_tail log_tail signals_json remote_json=false
     [[ -n "$step_dir" ]] || return 0
     command_exists jq || return 0
     mkdir -p "$step_dir" 2>/dev/null || return 0
@@ -1485,16 +1513,19 @@ _write_iteration_provider_summary_json() {
     log_tail="$step_dir/.provider-summary-log.tmp"
     tail -n "$max_lines" "$output_file" 2>/dev/null | _ralph_redact_provider_transcript > "$output_tail" 2>/dev/null || : > "$output_tail"
     tail -n "$max_lines" "$log_file" 2>/dev/null | _ralph_redact_provider_transcript > "$log_tail" 2>/dev/null || : > "$log_tail"
-    combined=$( { cat "$output_file" 2>/dev/null; tail -n 120 "$log_file" 2>/dev/null; } | tr '\n' ' ' )
-    signals_json=$(jq -n \
-        --arg text "$combined" \
-        '($text | ascii_downcase) as $t
+    # Never put a full transcript in argv. Parse the redacted tails and
+    # test the completion marker against the full file, including long lines.
+    local completed=false
+    if grep -qF '<promise>COMPLETE</promise>' "$output_file" 2>/dev/null; then completed=true; fi
+    signals_json=$(jq -n --rawfile stdout "$output_tail" --rawfile log "$log_tail" \
+        --argjson completed "$completed" \
+        '(($stdout + " " + $log) | ascii_downcase) as $t
          | {
              mentions_auth: ($t | test("auth|permission|credential|forbidden|unauthorized")),
              mentions_timeout: ($t | test("timeout|timed out|deadline")),
              mentions_no_change: ($t | test("no changes|nothing to change|no files modified|already fixed|no fix needed")),
              mentions_insufficient_context: ($t | test("insufficient|missing context|cannot safely|unable to identify")),
-             mentions_completion: ($text | test("<promise>COMPLETE</promise>"))
+             mentions_completion: $completed
            }' 2>/dev/null || printf '{}')
     [[ "${_RALPH_REMOTE_PROGRESS:-0}" == "1" ]] && remote_json=true
     [[ "$latency" == .* ]] && latency="0$latency"
@@ -1513,6 +1544,7 @@ _write_iteration_provider_summary_json() {
         --argjson verify_ok "$verify_json" \
         --argjson latency "$latency" \
         --argjson tokens "$tokens" \
+        --argjson attempts "${_RALPH_PROVIDER_ATTEMPTS:-0}" \
         --argjson lazy_streak "${LAZY_STREAK:-0}" \
         --argjson remote_progress "$remote_json" \
         --arg remote_session "${_RALPH_REMOTE_SESSION:-}" \
@@ -1538,7 +1570,8 @@ _write_iteration_provider_summary_json() {
            changed: $changed,
            verify_ok: $verify_ok,
            latency_seconds: $latency,
-           estimated_tokens: $tokens,
+            estimated_tokens: $tokens,
+            provider_attempts: $attempts,
            lazy_streak: $lazy_streak,
            remote_progress: $remote_progress,
            evidence: {
@@ -1562,6 +1595,8 @@ _write_iteration_provider_summary_json() {
 run_ai_with_fallback() {
     local tool="$1" role="$2" prompt="$3" log="$4" out="$5"
     local attempts="${AI_RETRY_ATTEMPTS:-3}" delay="${AI_RETRY_BASE_DELAY:-5}"
+    _RALPH_BUDGET_REASON=""
+    _RALPH_PROVIDER_ATTEMPTS=0
     local -a chain=(); mapfile -t chain < <(build_model_chain "$tool" "$role")
     [[ ${#chain[@]} -eq 0 ]] && chain=("${SELECTED_MODEL:-}")   # never empty
     local model rc=0 category idx=0 total=${#chain[@]}
@@ -1580,12 +1615,10 @@ run_ai_with_fallback() {
             model_attempts="${RALPH_LOCAL_MODEL_RETRY_ATTEMPTS:-1}"
             [[ "$model_attempts" =~ ^[0-9]+$ && "$model_attempts" -gt 0 ]] || model_attempts=1
         fi
-        retry_with_backoff "$model_attempts" "$delay" -- run_ai_tool "$tool" "$model" "$prompt" "$log" "$out" || rc=$?
+        _provider_attempts "$model_attempts" "$delay" "$tool" "$model" "$prompt" "$log" "$out" || rc=$?
         [[ $rc -eq 0 ]] && return 0
-        [[ $idx -ge $total ]] && break   # chain exhausted -> graceful degradation done
-        # Classify on stdout (the result file) PLUS the tail of the log — CLI tools write
-        # rate-limit/quota errors to STDERR, which run_ai_tool routes to the log, not $out.
-        category=$(classify_tool_failure "$(cat "$out" 2>/dev/null || true)$(printf '\n')$(tail -n 40 "$log" 2>/dev/null || true)" "$rc")
+        [[ -n "$_RALPH_BUDGET_REASON" || $idx -ge $total ]] && break
+        category=$_RALPH_LAST_FAILURE
         case "$category" in
             rate_limit|overloaded|quota|timeout)
                 if [[ "$category" == "timeout" ]] && ralph_local_model_attempt "$tool" "$model"; then
@@ -1602,6 +1635,50 @@ run_ai_with_fallback() {
     done
     return "${rc:-1}"
 }
+
+# Check the prospective cost BEFORE sleeping or starting a new process.
+# Reservations count attempted prompt tokens, including exhausted retries.
+_provider_can_start() {
+    local cost=$1 wait=$2 cap=${RALPH_MAX_RUN_TOKENS:-0}
+    if [[ "$cap" =~ ^[1-9][0-9]*$ ]] && (( ${RUN_TOKENS_TOTAL:-0} + cost > cap )); then
+        _RALPH_BUDGET_REASON="insufficient token budget for next prompt ($cost estimated tokens)"
+    elif (( ${_RALPH_RUN_DEADLINE:-0} > 0 && SECONDS + wait >= _RALPH_RUN_DEADLINE )); then
+        _RALPH_BUDGET_REASON="insufficient time budget for next attempt"
+    fi
+    [[ -z "$_RALPH_BUDGET_REASON" ]]
+}
+
+_provider_attempts() {
+    local attempts=$1 delay=$2 tool=$3 model=$4 prompt=$5 log=$6 out=$7
+    local cost=${_RALPH_ATTEMPT_TOKENS:-0} rc=1 n offset recent
+    [[ "$cost" =~ ^[0-9]+$ ]] || return 1
+    [[ "$attempts" =~ ^[1-9][0-9]*$ ]] || attempts=1
+    [[ "$delay" =~ ^(0|[1-9][0-9]*)$ ]] || delay=5
+    _RALPH_LAST_FAILURE=other
+    for ((n=1; n<=attempts; n++)); do
+        offset=0
+        if [[ -f "$log" ]]; then offset=$(_file_size_bytes "$log"); fi
+        _provider_can_start "$cost" 0 || return 1
+        RUN_TOKENS_TOTAL=$(( ${RUN_TOKENS_TOTAL:-0} + cost ))
+        _RALPH_PROVIDER_ATTEMPTS=$((_RALPH_PROVIDER_ATTEMPTS + 1))
+        if run_ai_tool "$tool" "$model" "$prompt" "$log" "$out"; then return 0; else rc=$?; fi
+        [[ -z "$_RALPH_BUDGET_REASON" ]] || return "$rc"
+        # Only classify this attempt. Earlier log lines can contain stale
+        # authorization or capacity failures from a different provider.
+        recent=$(tail -c 65536 "$out" 2>/dev/null || true)
+        recent+=$'\n'$(tail -c "+$((offset + 1))" "$log" 2>/dev/null | tail -c 65536 || true)
+        _RALPH_LAST_FAILURE=$(classify_tool_failure "$recent" "$rc")
+        case "$_RALPH_LAST_FAILURE" in auth|executor|quota) break ;; esac
+        (( n < attempts )) || break
+        (( delay <= 300 )) || delay=300
+        _provider_can_start "$cost" "$delay" || return "$rc"
+        log_warning "Attempt $n/$attempts failed (exit $rc). Retrying in ${delay}s."
+        if (( delay )); then sleep "$delay"; fi
+        delay=$((delay * 2))
+    done
+    return "$rc"
+}
+
 
 
 #######################################
@@ -1826,7 +1903,6 @@ execute_iteration() {
     local recent_changes=""
     local resource_context=""
     local user_provided_context=""
-    local project_instructions=""
     local prompt_content structured_prompt output
 
     # Display iteration header
@@ -1901,12 +1977,6 @@ execute_iteration() {
     local quality_context
     quality_context=$(load_quality_context)
 
-    # Same resolved instructions file (already located above as $agents_path).
-    if [[ -n "${agents_path:-}" && -f "$agents_path" ]]; then
-        project_instructions=$(cat "$agents_path")
-        log_debug "Loaded project-specific instructions from $agents_path"
-    fi
-
     # Load system resources and user context
     resource_context=$(get_resource_usage)
     user_provided_context=$(read_context_files)
@@ -1923,9 +1993,13 @@ execute_iteration() {
 
     # Surface the durable compounding layer: recurring signals + recent LOG narrative,
     # plus proven resolutions (approved skills) for problems currently open.
-    user_provided_context+="$(recall_signals)"
-    user_provided_context+="$(recall_log)"
-    declare -F recall_skills >/dev/null && user_provided_context+="$(recall_skills)" || true
+    if declare -F recall_knowledge >/dev/null; then
+        user_provided_context+="$(recall_knowledge)"
+    else
+        user_provided_context+="$(recall_signals)"
+        user_provided_context+="$(recall_log)"
+        declare -F recall_skills >/dev/null && user_provided_context+="$(recall_skills)" || true
+    fi
 
     # Optional in-loop Synapse grounding: fail-open retrieval from the agent backplane.
     local synapse_context
@@ -1968,7 +2042,7 @@ execute_iteration() {
 
     # Generate complete system prompt
     structured_prompt=$(generate_system_prompt \
-        "$prompt_content" \
+        "Follow the project instructions above and the current task and steering below." \
         "$plan_context" \
         "$prd_context" \
         "$diagram_context" \
@@ -1978,12 +2052,13 @@ execute_iteration() {
         "$resource_context" \
         "$user_provided_context" \
         "$quality_context" \
-        "$project_instructions")
+        "$prompt_content")
 
     # Estimate token count
     local est_tokens
     est_tokens=$(estimate_tokens "$structured_prompt")
     _RALPH_LAST_INPUT_TOKENS=$est_tokens
+    local _RALPH_ATTEMPT_TOKENS=$est_tokens _RALPH_PROVIDER_ATTEMPTS=0 _RALPH_LAST_FAILURE=""
     log_debug "Estimated prompt tokens: $est_tokens"
 
     # Execute AI tool
@@ -1997,6 +2072,11 @@ execute_iteration() {
     local ai_attempts="${AI_RETRY_ATTEMPTS:-3}"
     _run_manifest_heartbeat_safe provider_execution "$iteration" 1
     if ! run_ai_with_fallback "$TOOL" "${RALPH_ROLE:-engineer}" "$structured_prompt" "$LOG_FILE" "$temp_output"; then
+        if [[ -n "${_RALPH_BUDGET_REASON:-}" ]]; then
+            _run_manifest_heartbeat_safe budget_exceeded "$iteration" 1
+            return 3
+        fi
+        est_tokens=$((est_tokens * _RALPH_PROVIDER_ATTEMPTS))
         # Report the model actually used (the chain may have degraded past the primary).
         local used_model="${_RALPH_ACTIVE_MODEL:-$SELECTED_MODEL}"
         log_error "AI tool execution failed (model chain exhausted; last model: $used_model)"
@@ -2042,6 +2122,7 @@ execute_iteration() {
     fi
 
     # Validate artifacts and queue corrections for next iteration
+    local -a resolve_families=()
     local artifact_errors runtime_errors verify_ok=true
     artifact_errors=$(validate_artifacts)
     runtime_errors=$(verify_runtime)
@@ -2061,8 +2142,7 @@ execute_iteration() {
         # Both clean: count toward auto-resolving the failure families.
         SIGNAL_CLEAN_STREAK=$(( ${SIGNAL_CLEAN_STREAK:-0} + 1 ))
         if [[ "${RALPH_SIGNAL_AUTORESOLVE:-1}" == "1" && ${SIGNAL_CLEAN_STREAK:-0} -ge ${RALPH_SIGNAL_CLEAN_STREAK:-2} ]]; then
-            _signal_auto_resolve_family validation_failure || true
-            _signal_auto_resolve_family runtime_failure || true
+            resolve_families+=(validation_failure runtime_failure)
         fi
     fi
     LAST_VERIFY_OK="$verify_ok"; export LAST_VERIFY_OK
@@ -2083,14 +2163,15 @@ execute_iteration() {
     elif [[ "$remote_progress" == "1" ]]; then
         log_success "Remote provider progressed (${_RALPH_REMOTE_SESSION:-unknown}: ${_RALPH_REMOTE_STATE:-unknown})"
         LAZY_STREAK=0
-        _signal_auto_resolve_family lazy_streak >/dev/null 2>&1 || true
-        _signal_auto_resolve_family loop_detected >/dev/null 2>&1 || true
+        resolve_families+=(lazy_streak loop_detected)
     else
         log_success "Files modified - agent is making progress"
         LAZY_STREAK=0
         # Real progress clears stall/loop patterns.
-        _signal_auto_resolve_family lazy_streak >/dev/null 2>&1 || true
-        _signal_auto_resolve_family loop_detected >/dev/null 2>&1 || true
+        resolve_families+=(lazy_streak loop_detected)
+    fi
+    if (( ${#resolve_families[@]} )); then
+        _signal_auto_resolve_family "${resolve_families[@]}" >/dev/null 2>&1 || true
     fi
 
     # Log metrics (JSONL). Build with jq so special chars in TOOL/SELECTED_MODEL
@@ -2101,9 +2182,10 @@ execute_iteration() {
     [[ "$iteration_latency" == .* ]] && iteration_latency="0$iteration_latency"
     [[ "$iteration_latency" =~ ^[0-9]+(\.[0-9]+)?$ ]] || iteration_latency=0
     [[ "$est_tokens" =~ ^[0-9]+$ ]] || est_tokens=0
-    # Aggregate token accounting for the run-wide FinOps ceiling (checked in main()).
-    RUN_TOKENS_TOTAL=$(( ${RUN_TOKENS_TOTAL:-0} + est_tokens ))
-    export RUN_TOKENS_TOTAL
+    # A test/embedded provider may not use the standard retry loop.
+    if (( _RALPH_PROVIDER_ATTEMPTS > 0 )); then
+        est_tokens=$((est_tokens * _RALPH_PROVIDER_ATTEMPTS))
+    fi
     # Structured run-ledger enrichments: did project state change, and did this
     # iteration's build/artifact verification pass? (booleans, emitted as JSON.)
     local changed_json=false verify_json="${verify_ok:-true}"
@@ -2133,13 +2215,14 @@ execute_iteration() {
             --arg model "${_RALPH_ACTIVE_MODEL:-$SELECTED_MODEL}" \
             --argjson latency "${iteration_latency:-0}" \
             --argjson tokens "${est_tokens:-0}" \
+            --argjson attempts "${_RALPH_PROVIDER_ATTEMPTS:-0}" \
             --argjson tokens_total "${RUN_TOKENS_TOTAL:-0}" \
             --argjson lazy_streak "${LAZY_STREAK:-0}" \
             --argjson changed "$changed_json" \
             --argjson verify_ok "$verify_json" \
             --arg project_hash "$project_hash_after" \
             --argjson harness "$_harness_trace" \
-            '{timestamp:$timestamp, run_id:$run_id, iteration:$iteration, tool:$tool, model:$model, latency:$latency, tokens:$tokens, tokens_total:$tokens_total, lazy_streak:$lazy_streak, changed:$changed, verify_ok:$verify_ok, project_hash:$project_hash, harness:$harness}' 2>/dev/null)
+            '{timestamp:$timestamp, run_id:$run_id, iteration:$iteration, tool:$tool, model:$model, latency:$latency, tokens:$tokens, tokens_total:$tokens_total, provider_attempts:$attempts, lazy_streak:$lazy_streak, changed:$changed, verify_ok:$verify_ok, project_hash:$project_hash, harness:$harness}' 2>/dev/null)
     fi
     if [[ -n "$metrics_payload" ]]; then
         log_metrics "$metrics_payload"
@@ -2173,7 +2256,7 @@ execute_iteration() {
     _run_manifest_heartbeat_safe iteration_complete "$iteration" 1
 
     # Check for completion signal
-    if echo "$output" | grep -qF "<promise>COMPLETE</promise>"; then
+    if [[ "$output" == *"<promise>COMPLETE</promise>"* ]]; then
         if [[ "${RALPH_REQUIRE_VERIFY_ON_COMPLETE:-1}" == "1" && "${verify_ok:-true}" != "true" ]]; then
             # Blocking verification gate: a COMPLETE promise is REJECTED while the
             # build/artifact checks are failing, so the loop cannot declare success
@@ -2447,6 +2530,10 @@ main() {
     # fresh token/time budget). Consumed by the FinOps ceiling check below.
     export RUN_TOKENS_TOTAL=0
     RUN_START_TS=$(date +%s); export RUN_START_TS
+    local _RALPH_BUDGET_REASON="" _RALPH_RUN_DEADLINE=0
+    if [[ "${RALPH_MAX_RUN_SECONDS:-0}" =~ ^[1-9][0-9]*$ ]]; then
+        _RALPH_RUN_DEADLINE=$((SECONDS + RALPH_MAX_RUN_SECONDS))
+    fi
     local CONSECUTIVE_FAILURES=0
     local DRAIN_STREAK=0
 
@@ -2501,7 +2588,7 @@ main() {
             fi
         fi
 
-        # Execute iteration. Return codes: 0=complete, 1=continue, 2=hard tool failure.
+        # 0 complete, 1 continue, 2 provider failure, 3 budget denied.
         local iter_rc=0
         execute_iteration "$i" || iter_rc=$?
 
@@ -2523,12 +2610,8 @@ main() {
                 _set_run_outcome_safe failed provider_failure_circuit_breaker
                 exit 1
             fi
-            log_warning "Backing off before re-attempting the loop..."
-            sleep 5
         else
             CONSECUTIVE_FAILURES=0
-            log_info "Iteration $i complete. Continuing..."
-            sleep 2
         fi
 
         # Stop early once the backlog is provably drained for TWO consecutive
@@ -2570,7 +2653,12 @@ main() {
         # FinOps ceiling so an unattended loop cannot rack up unbounded cost.
         local _run_elapsed _budget_reason=""
         _run_elapsed=$(( $(date +%s) - ${RUN_START_TS:-$(date +%s)} ))
-        if _budget_reason=$(run_budget_exceeded "${RUN_TOKENS_TOTAL:-0}" "${RALPH_MAX_RUN_TOKENS:-0}" "$_run_elapsed" "${RALPH_MAX_RUN_SECONDS:-0}"); then
+        if [[ -n "$_RALPH_BUDGET_REASON" ]]; then
+            _budget_reason=$_RALPH_BUDGET_REASON
+        else
+            _budget_reason=$(run_budget_exceeded "${RUN_TOKENS_TOTAL:-0}" "${RALPH_MAX_RUN_TOKENS:-0}" "$_run_elapsed" "${RALPH_MAX_RUN_SECONDS:-0}") || _budget_reason=""
+        fi
+        if [[ -n "$_budget_reason" ]]; then
             log_error "Run budget exceeded: ${_budget_reason}. Aborting."
             record_signal budget_abort "run aborted: ${_budget_reason}" "run-budget" "raise RALPH_MAX_RUN_TOKENS / RALPH_MAX_RUN_SECONDS, or split the work" "budget_abort" "high" >/dev/null 2>&1 || true
             send_notification "Ralph stopped" "Run budget exceeded: ${_budget_reason}" "critical"
@@ -2592,6 +2680,18 @@ main() {
             review_run
             _set_run_outcome_safe paused single_iteration
             exit 0
+        fi
+
+        # The scheduler owns --once cadence. Never sleep on a terminal path.
+        if (( i < MAX_ITERATIONS )); then
+            local pause=2
+            if (( iter_rc == 2 )); then pause=5; fi
+            if (( _RALPH_RUN_DEADLINE > 0 && SECONDS + pause >= _RALPH_RUN_DEADLINE )); then
+                _set_run_outcome_safe failed budget_exceeded
+                log_error "Insufficient time for another iteration after backoff."
+                exit 1
+            fi
+            sleep "$pause"
         fi
     done
 
@@ -3794,15 +3894,15 @@ backlog_drained() {
     [[ -d "$beads_dir" ]] || return 1
     { [[ -x "$BD_BIN" ]] || command -v "$BD_BIN" >/dev/null 2>&1; } || return 1
 
-    local open inprog blocked closed
-    open=$(_bd count --status open --quiet 2>/dev/null || echo 0)
-    inprog=$(_bd count --status in_progress --quiet 2>/dev/null || echo 0)
-    blocked=$(_bd count --status blocked --quiet 2>/dev/null || echo 0)
-    closed=$(_bd count --status closed --quiet 2>/dev/null || echo 0)
-    [[ "$open" =~ ^[0-9]+$ ]] || open=0
-    [[ "$inprog" =~ ^[0-9]+$ ]] || inprog=0
-    [[ "$blocked" =~ ^[0-9]+$ ]] || blocked=0
-    [[ "$closed" =~ ^[0-9]+$ ]] || closed=0
-
-    [[ "$closed" -gt 0 && $(( open + inprog + blocked )) -eq 0 ]]
+    # A failed or malformed count is unknown, never proof of completion.
+    local state count
+    for state in open in_progress blocked closed; do
+        count=$(_bd count --status "$state" --quiet 2>/dev/null) || return 1
+        [[ "$count" =~ ^[0-9]+$ ]] || return 1
+        if [[ "$state" == closed ]]; then
+            (( 10#$count > 0 )) || return 1
+        else
+            (( 10#$count == 0 )) || return 1
+        fi
+    done
 }
