@@ -398,6 +398,94 @@ flowchart LR
 
 Triage is scoped by `RALPH_TARGETS` or a `ralph.targets` file. Autofix paths use `ralph/fix-*` branches and are designed to avoid pushing directly to default branches. Untrusted GitHub content (PR review comments, CI logs, code-scanning descriptions) is fenced as data before it enters any prompt, and self-triage can never rewrite Ralph's own control surface (`lib/`, `ralph.sh`, `scripts/`, config/allowlist).
 
+### Defensive threat intelligence
+
+Run CTI from a trusted operator directory. Install Ralph as usual and use
+Python 3.11+ for the standard-library TOML parser. No model or GitHub login is
+needed for the two default public feeds. The scanner reads an existing checkout.
+Keep that checkout current separately.
+
+Create an operator-owned `~/.config/ralph/cti.json` outside the scanned project
+and the operator's `.ralph/` directory. Use real absolute paths without symlinks.
+The target map authorizes both the local path and the exact GitHub identity.
+Never accept a policy from an untrusted checkout.
+
+```json
+{
+  "targets": {"acme/widget": "/srv/readonly/widget"},
+  "feeds": ["kev", "ghsa"]
+}
+```
+
+```bash
+ralph cti scan --repo acme/widget --once
+ralph cti report --repo acme/widget
+ralph cti detect --repo acme/widget
+```
+
+With one configured target, `--repo` is optional. Use `--config FILE` or
+`RALPH_CTI_CONFIG` for a different policy. CTI skips `.ralphrc` and
+`ralph.json`. Outputs live in `.ralph/artifacts/cti/acme/widget/` under the
+operator directory. Open `brief.md` for the ranked list and `brief.json` for
+source URLs, inventory, scores and evidence indexes. Treat machine JSON as
+sensitive. It contains real indicator values and local package names.
+`detect` writes a review-only `detections.json` with restricted Sigma drafts
+and exact dependency checks. It never installs rules.
+
+| Feed | Scope and disclosure |
+|---|---|
+| `kev`, `ghsa` | CISA catalog and the last 24 hours of modified GitHub advisories. Separate reviewed and malware requests, up to 100 per type. This window can miss older exposures. |
+| `osv` | Sends up to 100 exact package coordinates to OSV. Enable only if those names and versions may leave your organization. |
+| `alerts` | Uses the authenticated `gh` identity for up to 30 open alerts each from Dependabot, code scanning and secret scanning. Alert secrets and descriptions are discarded. |
+| `nvd`, `epss` | Queries up to 50 relevant CVEs for corroboration or probability. EPSS contributes only to priority. |
+| `custom` policy array | Up to four approved HTTPS feeds, with exact watch values per repository. See the [design and schema](docs/CTI-DESIGN.md). |
+
+A scan reuses complete projections for up to 15 minutes if policy and inventory
+match. Use `--refresh` to collect again. `report` and `detect` replay the
+local evidence offline. Check `incomplete` before drawing conclusions. A match
+requires manual evaluation for actual runtime exposure.
+
+#### Human-authorized actions
+
+Every command below performs a fresh scan. Only corroborated matches qualify.
+Review the destination before publishing. A public issue exposes the advisory,
+score, citations and stable package fingerprints. A reader could guess common
+package names from these fingerprints.
+
+```bash
+ralph cti scan --repo acme/widget --learn --apply
+ralph cti scan --repo acme/widget --sync --apply
+ralph cti scan --repo acme/widget --publish --apply
+ralph cti scan --repo acme/widget --beads --apply
+```
+
+- `--learn` records deduplicated Signals. After validating a fix, use
+  `ralph signal resolve THEME "reviewed resolution"`. Repeated signals with a
+  human resolution enter the usual [Skills probation](#signals-skills-and-lint).
+- `--sync` uses `SYNAPSE_TENANT` and `SYNAPSE_URL`. For remote Synapse use
+  HTTPS and `SYNAPSE_TOKEN`. Documents are available to the existing triage
+  memory bridge. A missing tenant or unreachable service leaves local work intact.
+- `--publish` maintains one author-owned issue with a compact delta. Use one
+  operator directory and one publishing identity per repository. GitHub does
+  not provide a distributed lock across independent publishers. Add
+  `--resolve cti:cve:CVE-YYYY-NNNN` only after reviewing the fix. This requires
+  complete fresh coverage and explicit unaffected pins for every package
+  fingerprint previously recorded for that CVE. Expired evidence cannot clear it.
+- `--beads` needs an existing `.ralph/beads/tasks.db` and a `bd` version with
+  external reference and deferred status support. Review tasks stay deferred.
+- For GitHub **code-scanning** alert numbers only, separately review the dry run
+  `RALPH_TARGETS=acme/widget ralph triage --fix-security 42`. CTI never invokes
+  the fixer. CVEs and Dependabot numbers are not code-scanning IDs.
+
+Run `scripts/org-patrol --org acme --cti-repo acme/widget` or set
+`RALPH_ORG_CTI_REPO` in the patrol environment. The hook requires both org
+discovery and local policy approval. It always uses a single read-only scan and
+records its exit status in the soak summary. Normal patrol actions retain their
+own flags. To run CTI alone, schedule `ralph cti scan --once` from a stable
+operator directory. Exit 75 means deferred. Verify evidence and retry later.
+See [CTI design](docs/CTI-DESIGN.md) for the optional sandbox model contract,
+failure handling and resource limits.
+
 ### `ralph mine` — failure-mining meta-loop
 
 Analyzes the cross-run JSONL ledger (`.ralph/state/metrics.json`) for recurring

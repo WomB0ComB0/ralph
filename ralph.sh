@@ -13,6 +13,15 @@ while [ -h "$SOURCE" ]; do
 done
 SCRIPT_DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
 
+# A passive inventory never executes project configuration or starts the agent loop.
+if [[ "${1:-}" == "cti" ]]; then
+    shift
+    # shellcheck source=lib/cti.sh
+    source "$SCRIPT_DIR/lib/cti.sh"
+    handle_cti_command "$@"
+    exit $?
+fi
+
 # Consolidated Libraries
 # Keep operator grants separate from project shell configuration.
 if [[ "${1:-}" == agent ]]; then
