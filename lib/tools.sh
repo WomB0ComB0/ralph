@@ -57,70 +57,16 @@ sanitize_id() {
 }
 
 #######################################
-# Compute hash of project state
-# Excludes heavy directories for performance
-# Returns: MD5 hash string, or empty string on error
+# One content digest at each iteration boundary. Keep its helper anchored
+# to the installation even when callers change directory.
 #######################################
-# Authoritative content snapshot at iteration boundaries. A shared maximum
-# mtime cannot prove that other files are unchanged or still exist.
-compute_project_hash() {
-    local project_dir="${PROJECT_DIR:-.}"
-    # Validate project directory exists
-    if [[ ! -d "$project_dir" ]]; then
-        log_error "Project directory not found: $project_dir"
-        return 1
-    fi
-    
-    # Ensure MD5 command is available
-    if ! detect_md5_command; then
-        log_error "No MD5 command available on this system"
-        return 1
-    fi
-    
-    log_debug "Computing project hash for: $project_dir"
-    local hash
-    local -a md5=()
-    IFS=' ' read -r -a md5 <<< "$MD5_COMMAND"
-    if git -C "$project_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        hash=$(
-            cd -- "$project_dir" || exit 1
-            # Missing tracked files (deletions) have no digest. The names
-            # remain NUL-delimited even for paths containing newlines.
-            git ls-files -c -o --exclude-standard -z |
-            { xargs -0 "${md5[@]}" -- 2>/dev/null || [[ $? == 123 ]]; } |
-            "${md5[@]}" | awk '{print $1}'
-        )
-    else
-        # Fallback to find with exclusions. Build the prune-expression from the
-        # configurable exclude names (defaults + RALPH_HASH_EXCLUDES + .ralph/excludes).
-        local _ex_names=() _prune=() _n _find_prune=()
-        mapfile -t _ex_names < <(hash_exclude_names)
-        _ex_names+=(.ralph)
-        for _n in "${_ex_names[@]+"${_ex_names[@]}"}"; do
-            [[ ${#_prune[@]} -gt 0 ]] && _prune+=(-o)
-            _prune+=(-name "$_n")
-        done
-        # Only add the prune group when non-empty; `find ... \( \)` is a syntax error.
-        if [[ ${#_prune[@]} -gt 0 ]]; then
-            _find_prune=( -type d \( "${_prune[@]}" \) -prune -o )
-        fi
+_RALPH_SNAPSHOT_HELPER="${BASH_SOURCE[0]%/*}/project_snapshot.py"
+[[ "$_RALPH_SNAPSHOT_HELPER" == /* ]] || _RALPH_SNAPSHOT_HELPER="$PWD/$_RALPH_SNAPSHOT_HELPER"
 
-        hash=$(
-            find "$project_dir" "${_find_prune[@]+"${_find_prune[@]}"}" -type f -print0 2>/dev/null | \
-            sort -z | \
-            xargs -0 "${md5[@]}" -- 2>/dev/null |
-            "${md5[@]}" 2>/dev/null |
-            awk '{print $1}'
-        )
-    fi
-    
-    if [[ -z "$hash" ]]; then
-        log_warning "Failed to compute project hash"
-        return 1
-    fi
-    
-    log_debug "Project hash: $hash"
-    echo "$hash"
+compute_project_hash() {
+    local -a excluded=()
+    mapfile -t excluded < <(hash_exclude_names)
+    python3 -ISB "$_RALPH_SNAPSHOT_HELPER" "${PROJECT_DIR:-.}" "${excluded[@]}"
 }
 
 #######################################

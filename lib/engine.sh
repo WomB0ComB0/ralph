@@ -1249,6 +1249,11 @@ run_ai_tool() {
         fi
     fi
 
+    # A shared run log can contain unrelated failures from earlier invocations.
+    local attempt_start=0
+    if [[ -f "$log_file" ]]; then attempt_start=$(_file_size_bytes "$log_file"); fi
+    : > "$output_file" || return 1
+
     # Build the argv (testable; no execution), then launch in the background.
     if ! _build_ai_cmd "$tool" "$model" "$resume"; then
         log_error "Unknown tool: $tool"
@@ -1324,7 +1329,12 @@ run_ai_tool() {
         return 1
     fi
     guardian_pid="${_RALPH_LAST_GUARDIAN_PID:-}"
-    if ! release_supervised_process "$pid" "$ack_file"; then
+    local deadline_hit=0
+    if (( ${_RALPH_RUN_DEADLINE:-0} > 0 && SECONDS >= _RALPH_RUN_DEADLINE )); then
+        deadline_hit=1
+        _RALPH_BUDGET_REASON="time budget exhausted before release"
+    fi
+    if (( deadline_hit )) || ! release_supervised_process "$pid" "$ack_file"; then
         log_error "Provider process boundary failed to release"
         terminate_owned_process "$pid" provider exit 0
         wait "$pid" 2>/dev/null || true
@@ -1443,7 +1453,9 @@ run_ai_tool() {
     fi
 
     local executor_failure_reason=""
-    if executor_failure_reason=$(classify_executor_startup_failure "$(cat "$output_file" 2>/dev/null || true)$(printf '\n')$(tail -n 80 "$log_file" 2>/dev/null || true)" "$exit_code"); then
+    local attempt_log
+    attempt_log=$(tail -c "+$((attempt_start+1))" "$log_file" 2>/dev/null | tail -n 80 | tail -c 65536 || true)
+    if executor_failure_reason=$(classify_executor_startup_failure "$(cat "$output_file" 2>/dev/null || true)"$'\n'"$attempt_log" "$exit_code"); then
         [[ "$exit_code" -eq 0 ]] && exit_code=70
         printf 'executor_failure: %s\n' "$executor_failure_reason" >> "$log_file" 2>/dev/null || true
     fi
@@ -1937,7 +1949,7 @@ execute_iteration() {
 
     # Capture project state before execution
     local project_hash_before
-    project_hash_before=$(compute_project_hash)
+    project_hash_before=$(compute_project_hash) || project_hash_before=''
     log_debug "Project hash before: $project_hash_before"
     _RALPH_REMOTE_PROGRESS=0
     _RALPH_REMOTE_STATE=""
@@ -2150,7 +2162,12 @@ execute_iteration() {
 
     # Analyze project changes
     local project_hash_after
-    project_hash_after=$(compute_project_hash)
+    project_hash_after=$(compute_project_hash) || project_hash_after=''
+    if [[ -z "$project_hash_before" || -z "$project_hash_after" ]]; then
+        log_warning "Incomplete project snapshot. No local progress credited."
+        project_hash_before=""
+        project_hash_after=""
+    fi
     log_debug "Project hash after: $project_hash_after"
 
     local remote_progress="${_RALPH_REMOTE_PROGRESS:-0}"

@@ -50,7 +50,17 @@ check test "$fp" != "$(_project_progress_fingerprint)"
 check test "$second" != "$(compute_project_hash)"
 mkdir -p .ralph node_modules
 fp=$(_project_progress_fingerprint)
+baseline=$(compute_project_hash)
 echo data > .ralph/runtime
+check test "$baseline" = "$(compute_project_hash)"
+ln -s "$tmp/external" link
+echo 'outside' > "$tmp/external"
+first=$(compute_project_hash)
+echo different > "$tmp/external"
+check test "$first" = "$(compute_project_hash)"
+ln -sfn other link
+check test "$first" != "$(compute_project_hash)"
+rm link
 echo data > node_modules/dep
 check test "$fp" = "$(_project_progress_fingerprint)"
 check test ! -e "$HOME/.cache/ralph/project_hash_cache"
@@ -80,8 +90,8 @@ check test "$calls" = 2
 check test "$RUN_TOKENS_TOTAL" = 20
 check test -n "$_RALPH_BUDGET_REASON"
 calls=0 RUN_TOKENS_TOTAL=0 RALPH_MAX_RUN_TOKENS=0
-_RALPH_RUN_DEADLINE=$((SECONDS+1))
-AI_RETRY_BASE_DELAY=5
+_RALPH_RUN_DEADLINE=$((SECONDS+30))
+AI_RETRY_BASE_DELAY=60
 sleep() { touch "$tmp/unwanted-wait"; }
 try_provider && exit 1
 check test "$calls" = 1
@@ -110,4 +120,7 @@ consume_events > "$tmp/window"
 check test "$(grep -c 'worker' "$tmp/window")" = 64
 check test "$(wc -c < "$tmp/window")" -lt 70000
 check test "$(sqlite3 "$tmp/events.db" "SELECT count(*) FROM sqlite_master WHERE name='events_recent'")" = 1
-echo "TOTAL: $pass passed, 0 failed"
+# Include a small matched timing sample for human inspection only.
+bench=$(python3 -ISB "$R/tests/bench_signals.py" --runs 1 --signals 40)
+check jq -e '.shell_p50_ms > 0 and .batch_p50_ms > 0' <<<"$bench"
+echo "TOTAL: $pass passed, 0 failed | $bench"
