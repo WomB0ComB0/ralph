@@ -113,9 +113,17 @@ class TestFeeds(unittest.TestCase):
 
     def test_pagination_is_bounded_and_visible(self):
         assets = [dict(ASSETS[0], name=f"fixture-{n}") for n in range(101)]
-        with patch.object(feeds, "fetch", return_value=json.dumps({"results": [{}] * 100}).encode()) as http:
+        first = json.dumps({"results": [{}] * 100}).encode()
+        second = json.dumps({"results": [{"vulns": [{"id": CVE}]}]}).encode()
+        with patch.object(feeds, "fetch", side_effect=[first, second]) as http:
+            rows, gaps = feeds.collect(REPO, assets + assets[-1:], ["osv"])
+            self.assertEqual([len(c.args[1]["queries"]) for c in http.call_args_list], [100, 1])
+            self.assertEqual(gaps, [])
+            self.assertEqual([r["name"] for r in rows], ["fixture-100"])
+        with patch.object(feeds, "fetch", side_effect=[first, TimeoutError()]):
             self.assertEqual(feeds.collect(REPO, assets, ["osv"]), ([], ["osv"]))
-            self.assertEqual(len(http.call_args.args[1]["queries"]), 100)
+        with patch.object(feeds, "fetch", return_value=first) as http:
+            self.assertEqual(feeds.collect(REPO, assets[:100], ["osv"]), ([], []))
             http.assert_called_once()
         data = json.dumps([{"ghsa_id": GHSA, "vulnerabilities": []}] * 100).encode()
         with patch.object(feeds, "fetch", side_effect=[data, b'[]']):
@@ -144,6 +152,42 @@ class TestFeeds(unittest.TestCase):
         self.assertEqual(next(r["cvss"] for r in rows if r["source"] == "nvd"), 8.5)
         self.assertEqual(next(r["epss"] for r in rows if r["source"] == "epss"), 0.07)
         self.assertNotIn("forbidden", json.dumps(rows))
+
+    def test_osv_inventory_limit_and_failure_preserve_prior_pages(self):
+        assets = [dict(ASSETS[0], name=f"fixture-{n}") for n in range(1024)]
+
+        def fake(url, body):
+            self.assertEqual(url, feeds.OSV_URL)
+            self.assertLessEqual(len(body["queries"]), 100)
+            return json.dumps({"results": [{}] * len(body["queries"])}).encode()
+
+        with patch.object(feeds, "fetch", side_effect=fake) as http:
+            self.assertEqual(feeds.collect(REPO, assets, ["osv"]), ([], []))
+            self.assertEqual(http.call_count, 11)
+            self.assertEqual([q["package"]["name"] for call in http.call_args_list
+                              for q in call.args[1]["queries"]], [a["name"] for a in assets])
+        first = json.dumps({"results": [{"vulns": [{"id": CVE}]}] + [{}] * 99}).encode()
+        with patch.object(feeds, "fetch", side_effect=[first, TimeoutError()]) as http:
+            rows, gaps = feeds.collect(REPO, assets, ["osv"])
+            self.assertEqual(gaps, ["osv"])
+            self.assertEqual(http.call_count, 2)
+            self.assertEqual([r["name"] for r in rows], ["fixture-0"])
+
+    def test_osv_continuations_keep_pin_identity_and_stop(self):
+        assets = ASSETS + [dict(ASSETS[0], name="other")]
+        first = json.dumps({"results": [{}, {"next_page_token": "opaque"}]}).encode()
+        last = json.dumps({"results": [{"vulns": [{"id": CVE}]}]}).encode()
+        with patch.object(feeds, "fetch", side_effect=[first, last]) as http:
+            rows, gaps = feeds.collect(REPO, assets, ["osv"])
+            self.assertEqual(gaps, [])
+            self.assertEqual([r["name"] for r in rows], ["other"])
+            self.assertEqual(http.call_args.args[1]["queries"], [
+                dict(http.call_args_list[0].args[1]["queries"][1], page_token="opaque")])
+            self.assertNotIn("opaque", json.dumps(rows))
+        repeated = json.dumps({"results": [{"next_page_token": "again"}]}).encode()
+        with patch.object(feeds, "fetch", return_value=repeated) as http:
+            self.assertEqual(feeds.collect(REPO, ASSETS, ["osv"]), ([], ["osv"]))
+            self.assertLessEqual(http.call_count, 4)
 
     def test_incomplete_queries(self):
         for response in ({"results": [{"next_page_token": "forbidden"}]}, {"results": []},

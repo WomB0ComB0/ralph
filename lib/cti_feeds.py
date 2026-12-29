@@ -184,22 +184,31 @@ _OSV_ECOSYSTEM = {
 }
 
 
-def _osv(assets):
-    # Only the explicit OSV option sends package coordinates to a third party.
-    pins = list(dict.fromkeys((a["ecosystem"], a["name"], a["version"]) for a in assets
-                             if a["version"] and a["ecosystem"] in _OSV_ECOSYSTEM))
-    if not pins:
-        return [], False
-    queries = [{"package": {"ecosystem": _OSV_ECOSYSTEM[eco], "name": name}, "version": ver}
-               for eco, name, ver in pins[:100]]
+_OSV_BATCH = 100
+_OSV_CONTINUATIONS = 3
+
+
+def _osv_page(batch, rows, seen):
+    # Match each result to its original package, even on a sparse continuation.
+    queries = []
+    for (eco, name, version), token in batch:
+        query = {"package": {"ecosystem": _OSV_ECOSYSTEM[eco], "name": name}, "version": version}
+        if token:
+            query["page_token"] = token
+        queries.append(query)
     results = _json(fetch(OSV_URL, {"queries": queries}))["results"]
-    _require(isinstance(results, list) and len(results) == len(queries))
-    rows = []
-    partial = len(pins) > len(queries)
-    # OSV guarantees one result per query in original order. querybatch supplies
-    # IDs only, so do not infer aliases or authoritative ranges from its output.
-    for (eco, name, version), result in zip(pins, results):
-        partial |= bool(result.get("next_page_token"))
+    _require(isinstance(results, list) and len(results) == len(batch))
+    more, partial = [], False
+    for (pin, _), result in zip(batch, results):
+        eco, name, version = pin
+        token = result.get("next_page_token", "")
+        _require(type(token) is str and len(token) <= 2048)
+        if token:
+            if (pin, token) in seen:
+                partial = True
+            else:
+                seen.add((pin, token))
+                more.append((pin, token))
         vulns = result.get("vulns", [])
         _require(isinstance(vulns, list))
         for vuln in vulns:
@@ -211,10 +220,37 @@ def _osv(assets):
             else:
                 partial = True
                 continue
+            # Only retain supported IDs. Page tokens and prose stay in memory.
+            if len(rows) >= 1000:
+                return [], True
             rows.append({"source": "osv", "url": OSV_URL, "ecosystem": eco,
                          "name": name, "version": version, **ids})
-            _require(len(rows) <= 1000)
-    return rows, partial
+    return more, partial
+
+
+def _osv(assets):
+    # Only the explicit OSV option sends package coordinates to a third party.
+    pins = dict.fromkeys((a["ecosystem"], a["name"], a["version"]) for a in assets
+                         if a["version"] and a["ecosystem"] in _OSV_ECOSYSTEM)
+    _require(len(pins) <= 1024)
+    # Prioritize first visits. Up to eleven initial batches and three requests
+    # for pending tokens, with no per-package retry loop.
+    pending = [(pin, "") for pin in pins]
+    rows, seen, partial = [], set(), False
+    budget = (len(pins) + _OSV_BATCH - 1) // _OSV_BATCH + _OSV_CONTINUATIONS
+    for _ in range(budget):
+        if not pending or len(rows) >= 1000:
+            break
+        batch, pending = pending[:_OSV_BATCH], pending[_OSV_BATCH:]
+        try:
+            more, truncated = _osv_page(batch, rows, seen)
+        except (OSError, http.client.HTTPException, ValueError, TypeError, LookupError,
+                AttributeError, OverflowError, RecursionError):
+            # Preserve earlier pages, but do not amplify an outage.
+            return rows, True
+        pending.extend(more)
+        partial |= truncated
+    return rows, partial or bool(pending)
 
 
 def _alerts(repo, kind, token):
@@ -282,9 +318,14 @@ def _epss(ids):
     return rows, len(ids) > 50 or data.get("total", len(entries)) > len(entries)
 
 
-def collect(repo, assets, feeds):
-    """An incomplete or failed adapter never implies previous findings are resolved."""
-    rows, incomplete = [], []
+def collect(repo, assets, feeds, *, previous=None):
+    """Reuse only complete projections of a replayed, policy- and inventory-bound brief."""
+    cached = previous["evidence"] if previous else []
+    reuse = set(feeds) - set(previous["incomplete"]) if previous else set()
+    package_sources = {"ghsa", "osv", "dependabot", "code-scanning", "secret-scanning"}
+    rows = [r for r in cached if r["source"] in package_sources and
+            (r["source"] if r["source"] in ("ghsa", "osv") else "alerts") in reuse]
+    incomplete = []
 
     def read(source, adapter, *args):
         try:
@@ -297,14 +338,12 @@ def collect(repo, assets, feeds):
         if truncated and source not in incomplete:
             incomplete.append(source)
 
-    if "kev" in feeds:
-        read("kev", _kev)
-    if "ghsa" in feeds:
+    if "ghsa" in feeds and "ghsa" not in reuse:
         for kind in ("reviewed", "malware"):
             read("ghsa", _ghsa, kind)
-    if "osv" in feeds:
+    if "osv" in feeds and "osv" not in reuse:
         read("osv", _osv, assets)
-    if "alerts" in feeds:
+    if "alerts" in feeds and "alerts" not in reuse:
         _require(re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo)
                  and repo.split("/")[1] not in (".", ".."))
         try:
@@ -318,12 +357,25 @@ def collect(repo, assets, feeds):
             for kind in ("dependabot", "code-scanning", "secret-scanning"):
                 read("alerts", _alerts, repo, kind, token)
 
-    if "nvd" in feeds or "epss" in feeds:
-        packages = {(a["ecosystem"], a["name"]) for a in assets}
-        ids = sorted({r["cve"] for r in rows if "cve" in r and "name" in r
-                      and (r["ecosystem"], r["name"]) in packages})
-        if ids and "nvd" in feeds:
-            read("nvd", _nvd, ids)
-        if ids and "epss" in feeds:
-            read("epss", _epss, ids)
+    # Projections only contain relevant KEV entries. A newly recovered package
+    # feed can expand the CVE set and require a new catalog or score lookup.
+    packages = {(a["ecosystem"], a["name"]) for a in assets}
+
+    def ids(records, include_unmatched_alerts=False):
+        return {r["cve"] for r in records if "cve" in r and "name" in r
+                and ((r["ecosystem"], r["name"]) in packages
+                     or (include_unmatched_alerts and r["source"] == "dependabot"))}
+
+    if "kev" in feeds:
+        if "kev" in reuse and ids(rows, True) <= ids(cached, True):
+            rows.extend(r for r in cached if r["source"] == "kev")
+        else:
+            read("kev", _kev)
+    current = ids(rows)
+    if current:
+        for source, adapter in (("nvd", _nvd), ("epss", _epss)):
+            if source in reuse and current == ids(cached):
+                rows.extend(r for r in cached if r["source"] == source)
+            elif source in feeds:
+                read(source, adapter, sorted(current))
     return rows, incomplete

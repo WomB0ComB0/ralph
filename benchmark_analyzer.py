@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import argparse
 from datetime import datetime
@@ -29,7 +30,8 @@ def calculate_stats(metrics):
         return None
     
     total_iterations = len(metrics)
-    total_latency = sum(m.get('latency', 0) for m in metrics)
+    latencies = sorted(m.get('latency', 0) for m in metrics)
+    total_latency = sum(latencies)
     total_tokens = sum(m.get('tokens', 0) for m in metrics)
     
     avg_latency = total_latency / total_iterations if total_iterations > 0 else 0
@@ -49,6 +51,8 @@ def calculate_stats(metrics):
     return {
         'total_iterations': total_iterations,
         'total_latency': total_latency,
+        'p50': latencies[math.ceil(len(latencies) * .50)-1],
+        'p95': latencies[math.ceil(len(latencies) * .95)-1],
         'total_tokens': total_tokens,
         'avg_latency': avg_latency,
         'avg_tokens': avg_tokens,
@@ -95,7 +99,8 @@ def cleanup_section(cleanup_stats: dict) -> list[str]:
     return lines
 
 
-def generate_report(stats: dict | None, output_file: str | None = None, cleanup_stats: dict | None = None) -> None:
+def generate_report(stats: dict | None, output_file: str | None = None, cleanup_stats: dict | None = None,
+                    wall_seconds: float | None = None) -> None:
     if not stats:
         print("No statistics to report.")
         return
@@ -106,9 +111,14 @@ def generate_report(stats: dict | None, output_file: str | None = None, cleanup_
     
     report.append("\n## Summary Metrics")
     report.append(f"- **Total Iterations:** {stats['total_iterations']}")
-    report.append(f"- **Total Execution Time:** {stats['total_latency']:.2f}s")
+    if wall_seconds is not None:
+        report.append(f"- **Full run wall time** {wall_seconds:.3f}s")
+    report.append(f"- **Recorded provider time** {stats['total_latency']:.3f}s")
+    report.append(f"- **Provider p50 / p95** {stats['p50']:.3f}s / {stats['p95']:.3f}s")
+    report.append("- Provider statistics cover recorded iterations including retries. "
+                  "Exhausted attempts may appear only in step summaries.")
     report.append(f"- **Total Tokens (Est):** {stats['total_tokens']}")
-    report.append(f"- **Average Latency/Iteration:** {stats['avg_latency']:.2f}s")
+    report.append(f"- **Average provider latency per iteration** {stats['avg_latency']:.2f}s")
     report.append(f"- **Average Tokens/Iteration:** {stats['avg_tokens']:.1f}")
     report.append(f"- **Max Lazy Streak:** {stats['max_lazy']}")
     
@@ -140,12 +150,15 @@ def main():
     parser.add_argument("--cleanup-stats", dest="cleanup_stats",
                         help="Optional `ralph cleanup-stats` JSON to fold into the report")
 
+    parser.add_argument("--wall-seconds", type=float, help="Optional elapsed real time for the full run")
     args = parser.parse_args()
+    if args.wall_seconds is not None and (not math.isfinite(args.wall_seconds) or args.wall_seconds < 0):
+        parser.error("invalid wall time")
 
     metrics = parse_metrics(args.input)
     stats = calculate_stats(metrics)
     cleanup_stats = load_cleanup_stats(args.cleanup_stats)
-    generate_report(stats, args.output, cleanup_stats)
+    generate_report(stats, args.output, cleanup_stats, args.wall_seconds)
 
 if __name__ == "__main__":
     main()

@@ -210,6 +210,7 @@ init_run_manifest() {
     _RALPH_RUN_STARTED_EPOCH="$epoch"
     _RALPH_RUN_PHASE="bootstrap"
     _RALPH_MANIFEST_LAST_HEARTBEAT="$epoch"
+    _RALPH_LAST_HEARTBEAT_SECONDS=$SECONDS
     _RALPH_CURRENT_ITERATION=0
     _RALPH_RUN_OUTCOME_STATUS=""
     _RALPH_RUN_OUTCOME_REASON=""
@@ -219,18 +220,19 @@ init_run_manifest() {
 run_manifest_heartbeat() {
     local phase="${1:-running}" iteration="${2:-${_RALPH_CURRENT_ITERATION:-0}}" force="${3:-0}"
     [[ "${_RALPH_RUN_ACTIVE:-0}" == "1" && "${_RALPH_RUN_FINALIZED:-0}" != "1" ]] || return 0
+    local interval="${RALPH_RUN_HEARTBEAT_INTERVAL:-15}"
+    [[ "$interval" =~ ^[1-9][0-9]*$ ]] || interval=15
+    if [[ "$force" != 1 && "$phase" == "${_RALPH_RUN_PHASE:-}" &&
+          -n "${_RALPH_LAST_HEARTBEAT_SECONDS:-}" ]] &&
+       (( SECONDS >= _RALPH_LAST_HEARTBEAT_SECONDS &&
+          SECONDS - _RALPH_LAST_HEARTBEAT_SECONDS < interval )); then
+        return 0
+    fi
     command -v jq >/dev/null 2>&1 || return 0
-
-    local file now epoch interval elapsed tokens lazy verify_ok resume_checkpoint
+    local file now epoch tokens lazy verify_ok resume_checkpoint
     file=$(run_manifest_file)
     [[ -f "$file" ]] || return 0
     epoch=$(date +%s)
-    interval=$(_run_manifest_number "${RALPH_RUN_HEARTBEAT_INTERVAL:-15}")
-    [[ "$interval" -gt 0 ]] || interval=15
-    elapsed=$(( epoch - ${_RALPH_MANIFEST_LAST_HEARTBEAT:-0} ))
-    if [[ "$force" != "1" && "$phase" == "${_RALPH_RUN_PHASE:-}" && "$elapsed" -lt "$interval" ]]; then
-        return 0
-    fi
 
     iteration=$(_run_manifest_number "$iteration")
     tokens=$(_run_manifest_number "${RUN_TOKENS_TOTAL:-0}")
@@ -259,6 +261,7 @@ run_manifest_heartbeat() {
          | .progress.lazy_streak = $lazy
          | .progress.last_verify_ok = $verify_ok'; then
         _RALPH_MANIFEST_LAST_HEARTBEAT="$epoch"
+        _RALPH_LAST_HEARTBEAT_SECONDS=$SECONDS
         _RALPH_RUN_PHASE="$phase"
         _RALPH_CURRENT_ITERATION="$iteration"
         return 0

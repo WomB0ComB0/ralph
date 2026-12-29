@@ -57,122 +57,16 @@ sanitize_id() {
 }
 
 #######################################
-# Compute hash of project state
-# Excludes heavy directories for performance
-# Returns: MD5 hash string, or empty string on error
+# One content digest at each iteration boundary. Keep its helper anchored
+# to the installation even when callers change directory.
 #######################################
-# Max mtime (epoch secs) over the project's hashable files, honouring the configured
-# excludes. Drives the project-hash cache so it invalidates on ANY working-tree change —
-# including UNCOMMITTED ones. (The old git path keyed the cache on the last COMMIT time, so
-# files the agent created/edited but did not commit were invisible -> false "no files
-# modified" / spurious lazy streaks.)
-_project_files_mtime() {
-    local dir="${1:-.}" _ex=() _prune=() _n _fp=() mt
-    mapfile -t _ex < <(hash_exclude_names)
-    for _n in "${_ex[@]+"${_ex[@]}"}"; do
-        [[ ${#_prune[@]} -gt 0 ]] && _prune+=(-o)
-        _prune+=(-name "$_n")
-    done
-    [[ ${#_prune[@]} -gt 0 ]] && _fp=( -type d \( "${_prune[@]}" \) -prune -o )
-    # GNU find (Linux) -printf is fastest; fall back to BSD `stat -f` (macOS) when -printf is absent.
-    mt=$(find "$dir" "${_fp[@]+"${_fp[@]}"}" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1)
-    if [[ -z "$mt" ]]; then
-        mt=$(find "$dir" "${_fp[@]+"${_fp[@]}"}" -type f -print0 2>/dev/null \
-             | xargs -0 stat -f '%m' 2>/dev/null | sort -n | tail -1)
-    fi
-    echo "$mt"
-}
+_RALPH_SNAPSHOT_HELPER="${BASH_SOURCE[0]%/*}/project_snapshot.py"
+[[ "$_RALPH_SNAPSHOT_HELPER" == /* ]] || _RALPH_SNAPSHOT_HELPER="$PWD/$_RALPH_SNAPSHOT_HELPER"
 
 compute_project_hash() {
-    local project_dir="${PROJECT_DIR:-.}"
-    local cache_file="${HOME}/.cache/ralph/project_hash_cache"
-    local cache_meta="${cache_file}.meta"
-    
-    # Validate project directory exists
-    if [[ ! -d "$project_dir" ]]; then
-        log_error "Project directory not found: $project_dir"
-        return 1
-    fi
-    
-    # Check cache validity
-    if [[ -f "$cache_file" ]] && [[ -f "$cache_meta" ]]; then
-        local cached_dir cached_mtime current_mtime
-        cached_dir=$(head -n1 "$cache_meta")
-        cached_mtime=$(tail -n1 "$cache_meta")
-        
-        # Current max mtime over the hashable files (catches uncommitted changes too).
-        current_mtime=$(_project_files_mtime "$project_dir"); [[ -z "$current_mtime" ]] && current_mtime="0"
-
-        # If same directory and no modifications, use cache
-        if [[ "$cached_dir" == "$project_dir" ]] && [[ "$cached_mtime" == "$current_mtime" ]]; then
-            log_debug "Using cached project hash"
-            cat "$cache_file"
-            return 0
-        fi
-    fi
-    
-    # Ensure MD5 command is available
-    if ! detect_md5_command; then
-        log_error "No MD5 command available on this system"
-        return 1
-    fi
-    
-    log_debug "Computing project hash for: $project_dir"
-    mkdir -p "$(dirname "$cache_file")"
-    
-    local hash
-    
-    # Optimization: Use git ls-files if available (much faster)
-    if is_git_repo; then
-        hash=$(
-            git -C "$project_dir" ls-files -c -o --exclude-standard -z | \
-            xargs -0 "$MD5_COMMAND" 2>/dev/null | \
-            "$MD5_COMMAND" 2>/dev/null | \
-            awk '{print $1}'
-        )
-        
-        # Cache keyed on working-tree mtime (NOT commit time) so uncommitted edits invalidate it.
-        local mtime
-        mtime=$(_project_files_mtime "$project_dir"); [[ -z "$mtime" ]] && mtime=$(date +%s)
-        printf '%s\n%s\n' "$project_dir" "$mtime" > "$cache_meta"
-    else
-        # Fallback to find with exclusions. Build the prune-expression from the
-        # configurable exclude names (defaults + RALPH_HASH_EXCLUDES + .ralph/excludes).
-        local _ex_names=() _prune=() _n _find_prune=()
-        mapfile -t _ex_names < <(hash_exclude_names)
-        for _n in "${_ex_names[@]+"${_ex_names[@]}"}"; do
-            [[ ${#_prune[@]} -gt 0 ]] && _prune+=(-o)
-            _prune+=(-name "$_n")
-        done
-        # Only add the prune group when non-empty; `find ... \( \)` is a syntax error.
-        if [[ ${#_prune[@]} -gt 0 ]]; then
-            _find_prune=( -type d \( "${_prune[@]}" \) -prune -o )
-        fi
-
-        hash=$(
-            find "$project_dir" "${_find_prune[@]+"${_find_prune[@]}"}" -type f -print0 2>/dev/null | \
-            sort -z | \
-            xargs -0 "$MD5_COMMAND" 2>/dev/null | \
-            "$MD5_COMMAND" 2>/dev/null | \
-            awk '{print $1}'
-        )
-        
-        # Cache keyed on the same working-tree mtime the check uses, so the cache can hit
-        # when nothing changed (previously this wrote `date +%s`, which never matched).
-        local mtime
-        mtime=$(_project_files_mtime "$project_dir"); [[ -z "$mtime" ]] && mtime=$(date +%s)
-        printf '%s\n%s\n' "$project_dir" "$mtime" > "$cache_meta"
-    fi
-    
-    if [[ -z "$hash" ]]; then
-        log_warning "Failed to compute project hash"
-        return 1
-    fi
-    
-    # Save to cache
-    echo "$hash" > "$cache_file"
-    log_debug "Project hash: $hash (cached)"
-    echo "$hash"
+    local -a excluded=()
+    mapfile -t excluded < <(hash_exclude_names)
+    python3 -ISB "$_RALPH_SNAPSHOT_HELPER" "${PROJECT_DIR:-.}" "${excluded[@]}"
 }
 
 #######################################
@@ -1400,7 +1294,9 @@ emit_event() {
     if command -v sqlite3 >/dev/null 2>&1; then
         mkdir -p "$(dirname "$bus")"
         # Create table safely
-        sqlite3 "$bus" "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, sender TEXT, type TEXT, payload TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP);" 2>/dev/null
+        sqlite3 "$bus" "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, sender TEXT,
+            type TEXT, payload TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP);
+            CREATE INDEX IF NOT EXISTS events_recent ON events(timestamp DESC, id DESC);" 2>/dev/null
         
         # Escape inputs to prevent SQL injection
         local escaped_sender escaped_type escaped_payload
@@ -1421,9 +1317,11 @@ consume_events() {
     bus=$(_get_bus)
     if [[ -f "$bus" ]] && command -v sqlite3 >/dev/null 2>&1; then
         local events
-        events=$(sqlite3 "$bus" "SELECT '[' || sender || '] ' || type || ': ' || payload FROM events WHERE timestamp > datetime('now', '-2 minutes') ORDER BY timestamp DESC;")
+        events=$(sqlite3 "$bus" "SELECT substr('[' || sender || '] ' || type || ': ' || payload,1,1024)
+            FROM events WHERE timestamp > datetime('now', '-2 minutes')
+            ORDER BY timestamp DESC, id DESC LIMIT 64;")
         if [[ -n "$events" ]]; then
-            echo -e "\n<war_room_events>\nRecent swarm activities:\n$events\n</war_room_events>"
+            printf '\n<war_room_events>\nRecent swarm activities:\n%s\n</war_room_events>\n' "$events"
         fi
     fi
 }

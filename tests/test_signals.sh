@@ -160,5 +160,43 @@ one=$(find "$SIGNAL_DIR" -maxdepth 1 -name '*.json' | head -1)
 n=$(jq -r '.related | length' "$one" 2>/dev/null)
 [[ "$n" -le 2 ]] && ok "related bounded by RALPH_SIGNAL_RELATED_MAX (got $n)" || bad "related not bounded (got $n)"
 
+echo "== one process per phase, including a dense graph and corrupt neighbors =="
+export SIGNAL_DIR="$TMP/batch signals"; init_signals
+for i in {1..1000}; do
+    printf '{"theme_key":"t%d","type":"vf","status":"resolved","runs":["shared"],"related":[]}\n' "$i" > "$SIGNAL_DIR/t$i.json"
+done
+printf '{"theme_key":"a","type":"vf","status":"open","runs":["shared","other"],"related":[]}\n' > "$SIGNAL_DIR/a.json"
+printf '{"theme_key":"b","type":"rf","status":"open","runs":["shared","other"],"related":[]}\n' > "$SIGNAL_DIR/b.json"
+printf '{"theme_key":"c","type":"rf","status":"ack","runs":["other"],"related":[]}\n' > "$SIGNAL_DIR/c.json"
+printf '{' > "$SIGNAL_DIR/broken.json"
+printf '{"theme_key":"../outside","status":"open","type":"vf","runs":["other"]}\n' > "$SIGNAL_DIR/mismatch.json"
+printf 'untouched\n' > "$TMP/outside.json"
+ln -s "$TMP/outside.json" "$SIGNAL_DIR/link.json"
+
+# Spy on the invocations, independent of CPU speed and CI load.
+python3() { echo worker >> "$TMP/launches"; command python3 "$@"; }
+jq() { echo jq >> "$TMP/launches"; command jq "$@"; }
+recall_signals >/dev/null
+RALPH_NOW=2027-01-04T00:00:00Z _signal_auto_resolve_family vf rf
+RALPH_SIGNAL_RELATED_MAX=2 link_related_signals
+ln "$SIGNAL_DIR/a.json" "$TMP/unchanged.json"
+RALPH_SIGNAL_RELATED_MAX=2 link_related_signals
+unset -f jq python3
+eq "one batch per phase, no per-record jq" $'worker\nworker\nworker\nworker' "$(cat "$TMP/launches")"
+eq "first family resolved" resolved "$(jq -r .status "$SIGNAL_DIR/a.json")"
+eq "second family uses the same timestamp" 2027-01-04T00:00:00Z "$(jq -r .resolved_at "$SIGNAL_DIR/b.json")"
+eq "acknowledged signal left alone" ack "$(jq -r .status "$SIGNAL_DIR/c.json")"
+eq "unique ordered links across runs" '["b","c"]' "$(jq -c .related "$SIGNAL_DIR/a.json")"
+eq "large groups keep the first distinct matches" '["a","b"]' "$(jq -c .related "$SIGNAL_DIR/t1000.json")"
+[[ "$SIGNAL_DIR/a.json" -ef "$TMP/unchanged.json" ]] && ok "unchanged graph keeps its inode" || bad "unchanged signal rewritten"
+eq "bad JSON left intact" '{' "$(cat "$SIGNAL_DIR/broken.json")"
+eq "malformed key does not redirect writes" untouched "$(cat "$TMP/outside.json")"
+[[ -L "$SIGNAL_DIR/link.json" ]] && ok "linked files ignored" || bad "symlink replaced"
+RALPH_SIGNAL_RELATED_MAX=0 link_related_signals
+eq "zero cap clears existing links" '[]' "$(jq -c .related "$SIGNAL_DIR/a.json")"
+printf '{"theme_key":"a-extra","runs":["shared"],"related":[]}\n' > "$SIGNAL_DIR/a-extra.json"
+RALPH_SIGNAL_RELATED_MAX=1 link_related_signals
+eq "order by theme, not filename" '["a"]' "$(jq -c .related "$SIGNAL_DIR/b.json")"
+
 printf '\n== TOTAL: %d passed, %d failed ==\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

@@ -176,5 +176,37 @@ RALPH_SKILL_REQUIRE_VERIFY=0 handle_skill_command approve "$q" >/dev/null 2>&1
 eq "RALPH_SKILL_REQUIRE_VERIFY=0 bypasses the gate" approved "$(jq -r .status "$SKILL_DIR/$q.json")"
 unset RALPH_SKILL_REQUIRE_VERIFY
 
+echo "== combined recall parity and process budget =="
+export SIGNAL_DIR="$TMP/batch" SKILL_DIR="$TMP/batch-skills" RALPH_GLOBAL_SKILL_DIR="$TMP/batch-global"
+export LOG_MD="$TMP/history.md" RALPH_SIGNAL_RECALL=2 RALPH_SKILL_RECALL=2
+mkdir -p "$RALPH_GLOBAL_SKILL_DIR"; init_signals; init_skills
+log_append "retained history"
+for t in a b c d e; do
+    printf '{"theme_key":"%s","type":"vf","status":"open","severity":"low","frequency":1,"observation":"obs","suggested_action":"act","regressed":false}\n' "$t" > "$SIGNAL_DIR/$t.json"
+    printf '{"theme_key":"%s","status":"approved","resolution":"global %s"}\n' "$t" "$t" > "$RALPH_GLOBAL_SKILL_DIR/$t.json"
+done
+printf '{"theme_key":"a","type":"vf","status":"ack","severity":"low","frequency":2,"observation":"obs","suggested_action":"act","regressed":true}\n' > "$SIGNAL_DIR/a.json"
+printf '{"theme_key":"b","type":"rf","status":"open","severity":"high","frequency":4,"observation":"obs","suggested_action":"act","regressed":false}\n' > "$SIGNAL_DIR/b.json"
+printf '{"theme_key":"b","status":"approved","resolution":"local b"}\n' > "$SKILL_DIR/b.json"
+printf '{' > "$SKILL_DIR/c.json"
+printf '{"theme_key":"d","status":"candidate"}\n' > "$SKILL_DIR/d.json"
+printf '{"theme_key":"e","status":"rejected"}\n' > "$SKILL_DIR/e.json"
+
+# Force the standalone jq path to get an independent reference digest.
+expected=$(_signal_batch_available() { return 1; }; printf '%s%s%s' "$(recall_signals)" "$(recall_log)" "$(recall_skills)")
+python3() { echo worker >> "$TMP/calls"; command python3 "$@"; }
+jq() { echo jq >> "$TMP/calls"; command jq "$@"; }
+actual=$(recall_knowledge)
+unset -f jq python3
+eq "combined signal, log and skill sections exactly match standalone recall" "$expected" "$actual"
+eq "combined prompt loads all signals and skills in one process" worker "$(cat "$TMP/calls")"
+[[ "$actual" == *REGRESSED*a:*b:*"retained history"*"local b"*"global a"* ]] && ok "regression wins signal rank, severity wins skill rank" || bad "combined ranking incorrect"
+all=$(recall_skills 20)
+[[ "$all" != *"global c"* && "$all" != *"global d"* && "$all" != *"global e"* ]] && ok "corrupt, candidate and rejected local skills suppress global approval" || bad "local authority lost"
+eq "zero limits preserve only log" "$(recall_log)" "$(RALPH_SIGNAL_RECALL=0 RALPH_SKILL_RECALL=0 recall_knowledge)"
+printf '{"theme_key":"x","type":"vf","status":"open","frequency":5}\n' > "$SIGNAL_DIR/x.json"
+_signal_auto_resolve_family vf rf
+[[ ! -e "$SKILL_DIR/x.json" ]] && ok "synthetic notes do not bypass candidate gate" || bad "auto-resolution captured as a skill"
+
 printf '\n== TOTAL: %d passed, %d failed ==\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

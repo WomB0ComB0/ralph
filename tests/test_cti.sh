@@ -127,6 +127,44 @@ for row in [dict(kev,cve='CVE-foo'),dict(kev,url='https://evil.example'),
             dict(kev,secret='ghp_SENSITIVE'),dict(advisory,cvss=11)]:
     rejects(scan,[row])
 assert scan([advisory],['kev'])['incomplete'] == ['kev']
+# Partial retry reuses only complete groups, keeps the oldest observation time
+# and never uses the brief's cache for a forced refresh.
+partial = json.loads((root/'brief.json').read_text())
+partial['collected_at'] = (cti.dt.datetime.now(cti.dt.UTC) - cti.dt.timedelta(minutes=5)).strftime('%Y-%m-%dT%H:%M:%SZ')
+(root/'brief.json').write_text(json.dumps(partial))
+pcfg, asset = cti.policy(p, repo)
+with patch.object(cti_feeds, 'fetch', side_effect=[TimeoutError(), json.dumps(
+        {'count': 1, 'vulnerabilities': [{'cveID': cv}]}).encode()]) as http:
+    retry = cti.scan(root,repo,pcfg,asset,False)
+    assert retry['incomplete'] == ['kev'] and retry['collected_at'] == partial['collected_at']
+    recovered = cti.scan(root,repo,pcfg,asset,False)
+    assert not recovered['incomplete'] and recovered['findings'][0]['verified']
+    assert recovered['collected_at'] == partial['collected_at']
+    assert [c.args[0] for c in http.call_args_list] == [cti_feeds.KEV_URL] * 2
+with patch.object(cti_feeds, 'fetch', side_effect=TimeoutError()) as http:
+    assert cti.scan(root,repo,pcfg,asset,True)['incomplete'] == ['ghsa','kev']
+    assert http.call_count == 3
+# KEV projections omit unrelated IDs. Recovering a package source with a new
+# CVE must trigger another KEV read before claiming complete coverage.
+scan([], ['ghsa'])
+with patch.object(cti_feeds,'_ghsa',side_effect=[([advisory],False),([],False)]), \
+     patch.object(cti_feeds,'_kev',return_value=([kev],False)) as fetch:
+    recovered = cti.scan(root,repo,pcfg,asset,False)
+    assert fetch.call_count == 1 and recovered['findings'][0]['verified']
+# Repeated retries must not reset the lifetime of reused evidence.
+partial = scan([advisory], ['kev'])
+partial['collected_at'] = '2000-01-01T00:00:00Z'
+(root/'brief.json').write_text(json.dumps(partial))
+with patch.object(cti_feeds,'fetch',side_effect=TimeoutError()) as http:
+    assert cti.scan(root,repo,pcfg,asset,False)['incomplete'] == ['ghsa','kev']
+    assert http.call_count == 3
+# A changed inventory invalidates even a very recent partial cache.
+scan([advisory], ['kev'])
+Path('src/package.json').write_text('{"dependencies":{"example":"1.2.4"}}')
+with patch.object(cti_feeds,'fetch',side_effect=TimeoutError()) as http:
+    assert cti.scan(root,repo,pcfg,asset,False)['incomplete'] == ['ghsa','kev']
+    assert http.call_count == 3
+Path('src/package.json').write_text('{"dependencies":{"example":"1.2.3"}}\n')
 cfg['feeds'] = []
 url = 'https://example.org/intel.json'
 cfg['allowed_urls'] = [url]
@@ -160,4 +198,4 @@ rejects(cti_custom.parse,'rss',b'<!DOCTYPE foo><rss/>')
 PY
 test "$before" = "$(sha256sum .ralphrc src/package.json "$R/ralph.sh" "$R"/lib/*.{sh,py} "$R/scripts/org-patrol")"
 test ! -e EXECUTED
-echo 'TOTAL: 21 passed, 0 failed'
+echo 'TOTAL: 26 passed, 0 failed'

@@ -206,6 +206,9 @@ run_ai_tool opencode "" "prompt" "$lf" "$of"; executor_rc=$?
 eq "zero-exit sandbox startup failure is promoted to executor rc" 70 "$executor_rc"
 grep -q 'executor_failure: executor sandbox startup failure' "$lf" && ok "executor failure reason recorded" || bad "executor failure reason missing: $(cat "$lf")"
 if grep -q 'AI Response Received' "$lf"; then bad "executor failure logged as AI response"; else ok "executor failure does not log AI response"; fi
+printf '%s\n' '#!/bin/bash' 'echo recovered' > "$estub/opencode"
+run_ai_tool opencode "" "prompt" "$lf" "$of"; executor_rc=$?
+eq "previous startup error cannot poison a successful attempt" 0 "$executor_rc"
 unset LOG_FILE RALPH_OPENCODE_JSON RALPH_TOOL_TIMEOUT PROJECT_DIR
 rm -rf "$edir"
 

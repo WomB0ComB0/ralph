@@ -149,18 +149,26 @@ def _events(source, path, doc):
     return events
 
 
-def _scan(project, source, events, gaps, cursors):
+def _scan(project, source, events, gaps, cursors, pages):
+    prior = pages.pop(source, None)
     remaining = _MAX_BYTES
     limit = 2 * 1024 * 1024 if source == "cti" else 128 * 1024
     with _directory(project, (".ralph", *_DIRS[source])) as folder:
         paths = _paths(folder, source, gaps)
-        start = cursors.get(source, 0) % len(paths) if paths else 0
-        for i in range(len(paths)):
-            if i == _MAX_FILES or remaining < limit:
-                gaps.add(source)
-                cursors[source] = (start + i) % len(paths)
+        # A page ends at the listing boundary. Do not wrap and reread the
+        # head. A changed listing may continue for fairness, but cannot earn
+        # a complete checkpoint until a clean pass starts from the beginning.
+        start = cursors.get(source, 0)
+        if not 0 <= start < len(paths):
+            start = 0
+        generation = _digest(paths) if start else None
+        changed = bool(start and generation != prior)
+        for i in range(start, len(paths)):
+            if i - start == _MAX_FILES or remaining < limit:
+                cursors[source] = i
+                pages[source] = "" if changed or source in gaps else generation or _digest(paths)
                 break
-            path = paths[(start + i) % len(paths)]
+            path = paths[i]
             # Reserve before attempting I/O. A racing file can fail after reading
             # the entire allowance, so refund unused bytes only on success.
             remaining -= limit
@@ -173,15 +181,21 @@ def _scan(project, source, events, gaps, cursors):
                 gaps.add(source)
         else:
             cursors[source] = 0
+            if changed:
+                pages[source] = ""
 
 
-def collect(root: Path, sources, cursors=None, *, expected_root=None):
+def collect(root: Path, sources, cursors=None, *, expected_root=None, pages=None):
     """Return (kind, id, evidence) tuples and names of incomplete sources.
 
     Missing optional stores are ordinary for a new checkout. A vanished project,
     invalid record, unsafe path, or truncated scan makes the source incomplete.
-    Pass a mutable source-to-offset map to rotate through oversized snapshots.
+    Pass cursors and a mutable pages map together to distinguish unfinished
+    listings from read errors. A blank page fingerprint requests a clean pass.
+    Callers without page tracking see all unfinished scans as gaps.
     """
+    tracked = pages is not None
+    pages = {} if pages is None else pages
     sources = set(sources)
     cursors = {} if cursors is None else cursors
     _require(sources <= SOURCES and root.anchor == "/" and ".." not in root.parts and root != Path("/"))
@@ -193,7 +207,7 @@ def collect(root: Path, sources, cursors=None, *, expected_root=None):
                 _require((info.st_dev, info.st_ino) == expected_root)
             for source in sorted(sources):
                 try:
-                    _scan(project, source, events, gaps, cursors)
+                    _scan(project, source, events, gaps, cursors, pages)
                 except FileNotFoundError:
                     # Distinguish an absent optional store from an empty, scanned one.
                     cursors[source] = None
@@ -201,4 +215,6 @@ def collect(root: Path, sources, cursors=None, *, expected_root=None):
                     gaps.add(source)
     except OSError:
         gaps.update(sources)
+    if not tracked:
+        gaps.update(pages)
     return events, sorted(gaps)

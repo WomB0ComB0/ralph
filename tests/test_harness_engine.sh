@@ -49,6 +49,7 @@ check test "$rc" = 1
 check grep -q '<harness_guidance>' captured
 check test "$(grep -A1 '^<quality_rubric>$' captured | tail -1)" = QUALITY-TEXT
 check test "$(grep -A1 '^<project_instructions>$' captured | tail -1)" = PROJECT-TEXT
+check test "$(grep -cF PROJECT-TEXT captured)" = 1
 check test "$LAST_VERIFY_OK" = false
 check grep -q 'completion is BLOCKED' <<< "$NEXT_INSTRUCTION"
 check jq -e '.harness.trigger=="ordinary" and (.harness.components|length)>0 and .tokens==42 and .verify_ok==false' "$METRICS_FILE"

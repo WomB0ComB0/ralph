@@ -555,7 +555,7 @@ declare -g CURRENT_TASK="Setup"
 # Initialize progress timer
 #######################################
 start_progress_timer() {
-    PROGRESS_START_TIME=$(date +%s)
+    PROGRESS_START_TIME=$SECONDS
 }
 
 #######################################
@@ -563,33 +563,19 @@ start_progress_timer() {
 # This uses ANSI escapes to clear the line and redraw
 #######################################
 render_status_bar() {
-    local iteration=$1
-    local max=$2
-    local spinner_idx=$3
-    
-    local spin='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
-    local char="${spin:$spinner_idx:1}"
-    
-    local now
-    now=$(date +%s)
-    local elapsed=$((now - PROGRESS_START_TIME))
-    local timer
-    timer=$(printf "%02d:%02d" $((elapsed / 60)) $((elapsed % 60)))
-    
-    # Beads Stats (War Room context)
-    local ready_tasks
-    ready_tasks=$(bd count --status open --quiet 2>/dev/null || echo "0")
-    local model_short=${SELECTED_MODEL:-}; model_short=${model_short##*/}   # guarded: triage/standalone callers don't set SELECTED_MODEL (set -u safe)
-    
-    # Format: [CHAR] [ITER/MAX] [READY] [MODEL] STEP: Task... (Time)
-    printf "\r\033[K%b[%s]%b %b[%d/%d]%b %b[Ready:%s]%b %b[%s]%b %b%s:%b %s %b(%s)%b" \
-        "${_RALPH_COLOR_MAGENTA}" "$char" "${_RALPH_COLOR_NC}" \
-        "${_RALPH_COLOR_CYAN}" "$iteration" "$max" "${_RALPH_COLOR_NC}" \
-        "${_RALPH_COLOR_GREEN}" "$ready_tasks" "${_RALPH_COLOR_NC}" \
-        "${_RALPH_COLOR_BLUE}" "$model_short" "${_RALPH_COLOR_NC}" \
-        "${_RALPH_COLOR_YELLOW}" "$CURRENT_STEP" "${_RALPH_COLOR_NC}" \
-        "${CURRENT_TASK:0:30}" \
-        "${_RALPH_COLOR_BLUE}" "$timer" "${_RALPH_COLOR_NC}"
+    [[ -t 1 ]] || return 0
+    local iteration=$1 max=$2 spinner_idx=$3
+    local spin='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' elapsed=$((SECONDS - PROGRESS_START_TIME)) timer
+    local model_short=${SELECTED_MODEL:-}
+    model_short=${model_short##*/}
+    # Display only. Every subprocess here delays the next supervision check.
+    printf -v timer "%02d:%02d" $((elapsed / 60)) $((elapsed % 60))
+    printf "\r\033[K%b[%s]%b %b[%d/%d]%b %b[%s]%b %b%s:%b %s %b(%s)%b" \
+        "$_RALPH_COLOR_MAGENTA" "${spin:$spinner_idx:1}" "$_RALPH_COLOR_NC" \
+        "$_RALPH_COLOR_CYAN" "$iteration" "$max" "$_RALPH_COLOR_NC" \
+        "$_RALPH_COLOR_BLUE" "$model_short" "$_RALPH_COLOR_NC" \
+        "$_RALPH_COLOR_YELLOW" "$CURRENT_STEP" "$_RALPH_COLOR_NC" \
+        "${CURRENT_TASK:0:30}" "$_RALPH_COLOR_BLUE" "$timer" "$_RALPH_COLOR_NC"
 }
 
 #######################################
