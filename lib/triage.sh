@@ -201,7 +201,7 @@ _triage_default_branch() {
 _triage_current_failed_runs() {
     local repo="$1" limit="${2:-5}" context="${3:-scan}" window="${RALPH_TRIAGE_CI_WINDOW:-100}"
     local fields="databaseId,name,workflowDatabaseId,headBranch,url,status,conclusion"
-    local rc=0 runs branches summary output
+    local rc=0 runs branches summary output live="null" shown
     [[ "$window" =~ ^[1-9][0-9]{0,3}$ ]] || window=100
     [[ "$limit" =~ ^(0|[1-9][0-9]{0,3})$ ]] || limit=5
     if [[ "$context" == "autofix" ]]; then
@@ -239,14 +239,123 @@ _triage_current_failed_runs() {
                 | .[0] | .runs |= map(select(.headBranch == "" or $live[.headBranch] != null))
            ' 2>/dev/null); then
             summary="$output"
+            live=$(jq -c 'map(.name)' <<< "$branches" 2>/dev/null) || live="null"
         else
             rc=75
         fi
     fi
     if ! jq -ce --argjson n "$limit" '.runs[:$n]' <<< "$summary"; then return 75; fi
     if [[ "$context" == "scan" ]]; then
+        shown=$(jq -c --argjson n "$limit" '.runs[:$n] | map(.databaseId)' <<< "$summary" 2>/dev/null) || shown="[]"
+        _triage_save_ci_window "$runs" "$live" "$shown"
         jq -e --argjson n "$limit" '(.full | not) and (.runs | length <= $n)' <<< "$summary" >/dev/null || rc=75
         return "$rc"
+    fi
+    return 0
+}
+
+# Save the validated run window for _triage_ci_superseded when the caller sets
+# _TRIAGE_CI_EVIDENCE. LIVE is the complete branch list or null; SHOWN holds the
+# run IDs reported this scan.
+_triage_save_ci_window() {
+    local runs="$1" live="$2" shown="$3" ev="${_TRIAGE_CI_EVIDENCE:-}"
+    [[ -n "$ev" ]] || return 0
+    jq -c --argjson live "$live" --argjson shown "$shown" '{live: $live, shown: $shown,
+        window: map({id: .databaseId, wf: .workflowDatabaseId, branch: .headBranch, status, conclusion})}' \
+        <<< "$runs" > "$ev" 2>/dev/null || : > "$ev"
+}
+
+# The repo's branch names as a JSON array, or null unless the list is complete.
+_triage_ci_live_branches() {
+    local repo="$1" ev="$2" branches
+    if jq -ce '.live | arrays' "$ev" 2>/dev/null; then return 0; fi
+    if branches=$(gh api "repos/$repo/branches?per_page=100" 2>/dev/null) &&
+       jq -ce 'select(type == "array" and length > 0 and length < 100
+           and all(.[]; .name | type == "string" and length > 0)) | map(.name)' <<< "$branches" 2>/dev/null; then
+        return 0
+    fi
+    printf 'null'
+}
+
+# A full run window cannot show that an absent failure was fixed, so the CI feed
+# stays incomplete. It can still show that a RECORDED failure is stale. Each open
+# CI signal's evidence ends in the URL of the newest failing run seen for it. That
+# run is stale when it later passed on re-run, when a newer completed run of the
+# same workflow on the same branch passed, or failed and is reported this scan,
+# or when a complete branch list no longer has its branch. Anything else stays open,
+# including a current failure past the display limit. A run older than the window
+# costs one lookup, at most RALPH_TRIAGE_CI_LOOKUPS (default 25) per repo per scan.
+# Prints KEY<TAB>REASON.
+_triage_ci_superseded() {
+    local repo="$1" ev="$2" dir="${SIGNAL_DIR:-.ralph/artifacts/signals}"
+    local max="${RALPH_TRIAGE_CI_LOOKUPS:-25}" type prefix f key run_id run reason branch wf
+    local live="" lookups=0 deferred=0 looked_up
+    command_exists jq || return 0
+    [[ -s "$ev" && -d "$dir" ]] || return 0
+    [[ "$max" =~ ^(0|[1-9][0-9]{0,3})$ ]] || max=25
+    type=$(_triage_signal_type ci "$repo")
+    prefix=$(printf '%s' "$type" | tr '[:upper:]_' '[:lower:]-')
+    for f in "$dir/$prefix--"*.json; do
+        [[ -f "$f" ]] || continue
+        key="${f##*/}"; key="${key%.json}"
+        [[ "$key" =~ ^[a-z0-9-]+$ ]] || continue
+        run_id=$(jq -er --arg key "$key" --arg type "$type" --arg obs "ci finding in $repo" \
+            --arg base "https://github.com/$repo/actions/runs/" '
+            select(.theme_key == $key and .type == $type and .observation == $obs
+                and (.status == "open" or .status == "ack"))
+            | .evidence | strings
+            | capture("\\((?<base>https://github\\.com/[^ ()]+/actions/runs/)(?<id>[0-9]{1,20})\\)$")
+            | select(.base == $base) | .id' "$f" 2>/dev/null) || continue
+        run=$(jq -ce --argjson id "$run_id" '.window | map(select(.id == $id)) | .[0] // empty' "$ev" 2>/dev/null) || run=""
+        looked_up=0
+        if [[ -z "$run" ]]; then
+            if [[ "$lookups" -ge "$max" ]]; then deferred=$((deferred + 1)); continue; fi
+            lookups=$((lookups + 1)); looked_up=1
+            run=$(gh api "repos/$repo/actions/runs/$run_id" 2>/dev/null | jq -ce '
+                select((.id | type == "number") and (.workflow_id | type == "number")
+                    and (.head_branch | type == "string") and (.status | type == "string"))
+                | {id, wf: .workflow_id, branch: .head_branch, status,
+                   conclusion: (.conclusion // "" | strings)}' 2>/dev/null) || continue
+        fi
+        reason=$(jq -r --argjson r "$run" '
+            ([.window[] | select(.wf == $r.wf and .branch == $r.branch and .id > $r.id
+                and .status == "completed" and (.conclusion | IN("success", "failure")))]
+             | max_by(.id)) as $next
+            | if $r.status == "completed" and $r.conclusion == "success" then
+                "its run later passed on re-run"
+              elif $next == null then empty
+              elif $next.conclusion == "success" then
+                "a newer run of the same workflow on the same branch passed"
+              elif (.shown | index([$next.id])) != null then
+                "a newer failing run of the same workflow on the same branch is reported separately"
+              else empty end' "$ev" 2>/dev/null) || continue
+        if [[ -z "$reason" ]]; then
+            branch=$(jq -r '.branch' <<< "$run")
+            [[ -n "$branch" ]] || continue
+            [[ -n "$live" ]] || live=$(_triage_ci_live_branches "$repo" "$ev")
+            if jq -e --arg b "$branch" 'arrays | all(.[]; . != $b)' <<< "$live" >/dev/null 2>&1; then
+                reason="its branch no longer exists"
+            elif [[ "$looked_up" == 1 ]]; then
+                # A run older than the window: any newer run of its workflow on its
+                # branch may be older than the window too, so ask for those directly.
+                if [[ "$lookups" -ge "$max" ]]; then deferred=$((deferred + 1)); continue; fi
+                lookups=$((lookups + 1))
+                wf=$(jq -r '.wf' <<< "$run")
+                reason=$(gh api -X GET "repos/$repo/actions/workflows/$wf/runs" -f branch="$branch" \
+                        -f status=completed -F per_page=20 2>/dev/null | jq -r --argjson id "$run_id" '
+                    [.workflow_runs[]? | select((.id | type == "number") and .id > $id
+                        and (.conclusion | IN("success", "failure")))]
+                    | max_by(.id) // empty
+                    | if .conclusion == "success" then
+                        "a newer run of the same workflow on the same branch passed"
+                      else empty end' 2>/dev/null) || continue
+            fi
+            [[ -n "$reason" ]] || continue
+        fi
+        printf '%s\t%s\n' "$key" "$reason"
+    done
+    if [[ "$deferred" -gt 0 ]]; then
+        log_info "[$repo] deferred $deferred CI signal check(s) past RALPH_TRIAGE_CI_LOOKUPS=$max." >&2
     fi
     return 0
 }
@@ -320,7 +429,7 @@ _triage_reconcile_signals() {
     declare -F signal_resolve >/dev/null 2>&1 || return 0
     local dir="${SIGNAL_DIR:-.ralph/artifacts/signals}"
     [[ -d "$dir" ]] || return 0
-    local f key identity resolved=0
+    local f key identity note resolved=0 superseded_n=0
     for f in "$dir"/triage-*.json; do
         [[ -f "$f" ]] || continue
         key="${f##*/}"; key="${key%.json}"
@@ -328,11 +437,22 @@ _triage_reconcile_signals() {
         identity=$(jq -er --arg key "$key" '
             select(.theme_key == $key and (.status == "open" or .status == "ack"))
             | .type + " " + .observation' "$f" 2>/dev/null) || continue
-        [[ "$identity" =~ ^[a-zA-Z0-9_./[:space:]-]+$ && -n "${covered[$identity]:-}" ]] || continue
-        signal_resolve "$key" "auto-resolved: absent from latest complete triage scan" >/dev/null 2>&1 || continue
-        resolved=$((resolved + 1))
+        if [[ "$identity" =~ ^[a-zA-Z0-9_./[:space:]-]+$ && -n "${covered[$identity]:-}" ]]; then
+            note="auto-resolved: absent from latest complete triage scan"
+        elif [[ -n "${superseded[$key]:-}" ]]; then
+            note="auto-resolved: ${superseded[$key]}"
+        else
+            continue
+        fi
+        signal_resolve "$key" "$note" >/dev/null 2>&1 || continue
+        if [[ "$note" == *"latest complete triage scan" ]]; then
+            resolved=$((resolved + 1))
+        else
+            superseded_n=$((superseded_n + 1))
+        fi
     done
     [[ "$resolved" -gt 0 ]] && log_info "Auto-resolved $resolved stale triage signal(s) absent from the latest complete scan."
+    [[ "$superseded_n" -gt 0 ]] && log_info "Auto-resolved $superseded_n stale CI signal(s) that newer run evidence superseded."
     return 0
 }
 
@@ -1733,13 +1853,16 @@ handle_triage_command() {
         return 0
     fi
     log_info "Triaging ${#targets[@]} repo(s), read-only: ${targets[*]}"
-    local all repo scan_rc incomplete=0 cat type
+    local all ev repo scan_rc incomplete=0 cat type skey sreason
     local -a _TRIAGE_COMPLETE_FEEDS=()
-    local -A covered=() observed=()
+    local -A covered=() observed=() superseded=()
     all=$(mktemp) || return 1
+    ev=$(mktemp) || { rm -f "$all"; return 1; }
+    local _TRIAGE_CI_EVIDENCE="$ev"
     for repo in "${targets[@]}"; do
         scan_rc=0
         _TRIAGE_COMPLETE_FEEDS=()
+        : > "$ev"
         triage_scan_repo "$repo" >> "$all" || scan_rc=$?
         if [[ "$scan_rc" -ne 0 ]]; then
             incomplete=1
@@ -1751,7 +1874,14 @@ handle_triage_command() {
             type=$(_triage_signal_type "$cat" "$repo")
             covered["$type $cat finding in $repo"]=1
         done
+        # An incomplete CI feed can still prove individual recorded failures stale.
+        if [[ " ${_TRIAGE_COMPLETE_FEEDS[*]-} " != *" ci "* ]]; then
+            while IFS=$'\t' read -r skey sreason; do
+                [[ "$skey" =~ ^[a-z0-9-]+$ && -n "$sreason" ]] && superseded["$skey"]="$sreason"
+            done < <(_triage_ci_superseded "$repo" "$ev")
+        fi
     done
+    rm -f "$ev"
     local count; count=$(wc -l < "$all" | tr -d ' ')
     if [[ "$count" -eq 0 ]]; then
         if [[ "$incomplete" -eq 0 ]]; then

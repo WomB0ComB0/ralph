@@ -212,6 +212,81 @@ eq "missing CI coverage preserves old key" open "$(jq -r .status "$SIGNAL_DIR/$o
 unset RALPH_TARGETS SIGNAL_DIR SIGNAL_ARCHIVE_DIR
 unset -f gh triage_scan_repo
 
+echo "== saturated CI window: recorded failures resolve only on newer run evidence =="
+# Newest first. Eight runs with RALPH_TRIAGE_CI_WINDOW=8 fill the window, so the CI
+# feed is incomplete and no absent CI signal may resolve merely by being absent.
+# Current failures: Build/main (#12) and Lint/main (#5). CI/main went green (#9).
+# Docs/main #10 passed on re-run. feature/gone was deleted.
+# The section above unset its triage_scan_repo stub, which removed the real one too.
+source "$R/lib/triage.sh"
+sat_run() { printf '{"databaseId":%s,"name":"%s","workflowDatabaseId":%s,"headBranch":"%s","url":"https://github.com/o/r/actions/runs/%s","status":"%s","conclusion":"%s"}' "$1" "$2" "$3" "$4" "$1" "$5" "$6"; }
+SAT_RUNS="[$(sat_run 12 Build 30 main completed failure),$(sat_run 10 Docs 31 main completed success),$(sat_run 9 CI 25 main completed success),$(sat_run 8 CI 25 main completed failure),$(sat_run 7 Lint 26 main in_progress ''),$(sat_run 6 Lint 26 main completed cancelled),$(sat_run 5 Lint 26 main completed failure),$(sat_run 4 CI 25 feature/gone completed failure)]"
+SAT_LOG="$TMP/sat-gh.log"
+gh() {
+    echo "gh $*" >> "$SAT_LOG"
+    case "$*" in
+        run\ list*) printf '%s' "$SAT_RUNS" ;;
+        api\ repos/o/r/branches*) printf '[{"name":"main"},{"name":"feature/live"},{"name":"quiet"}]' ;;
+        api\ repos/o/r/actions/runs/2) printf '{"id":2,"workflow_id":26,"head_branch":"main","status":"completed","conclusion":"failure"}' ;;
+        api\ repos/o/r/actions/runs/1) printf '{"id":1,"workflow_id":27,"head_branch":"quiet","status":"completed","conclusion":"failure"}' ;;
+        api\ repos/o/r/actions/runs/3) printf '{"id":3,"workflow_id":28,"head_branch":"main","status":"completed","conclusion":"failure"}' ;;
+        api\ -X\ GET\ repos/o/r/actions/workflows/27/runs\ -f\ branch=quiet\ *) printf '{"workflow_runs":[{"id":13,"conclusion":"cancelled"},{"id":1,"conclusion":"failure"}]}' ;;
+        api\ -X\ GET\ repos/o/r/actions/workflows/28/runs\ -f\ branch=main\ *) printf '{"workflow_runs":[{"id":11,"conclusion":"success"},{"id":3,"conclusion":"failure"}]}' ;;
+        api\ repos/o/r/actions/runs/*) echo "HTTP 404: Not Found" >&2; return 1 ;;
+        *) printf '[]' ;;
+    esac
+}
+export SIGNAL_DIR="$TMP/sat-signals" SIGNAL_ARCHIVE_DIR="$TMP/sat-signals/.archive" RALPH_TARGETS="o/r" RALPH_TRIAGE_CI_WINDOW=8
+rm -rf "$SIGNAL_DIR"; init_signals; : > "$SAT_LOG"
+sat_sig() { record_signal "$(_triage_signal_type ci "${3:-o/r}")" "ci finding in ${3:-o/r}" "$1 (https://github.com/${4:-o/r}/actions/runs/$2)" "review" "triage" medium; }
+s_green=$(sat_sig "CI failed on main" 8)
+s_rerun=$(sat_sig "Docs failed on main" 10)
+s_gone=$(sat_sig "CI failed on feature/gone" 4)
+s_current=$(sat_sig "Lint failed on main" 5)
+s_renamed=$(sat_sig "Old Lint failed on main" 2)
+s_quiet=$(sat_sig "Nightly failed on quiet" 1)
+s_release=$(sat_sig "Release failed on main" 3)
+s_missing=$(sat_sig "Gone failed on main" 77)
+s_foreign=$(sat_sig "Ext failed on main" 9 o/r other/r)
+sat_out=$(handle_triage_command 2>&1); sat_rc=$?
+st() { jq -r .status "$SIGNAL_DIR/$1.json"; }
+eq "saturated scan command succeeds" 0 "$sat_rc"
+printf '%s' "$sat_out" | grep -q 'Skipping triage signal reconciliation' && ok "full window still marks the CI feed incomplete" || bad "full window treated as complete: $sat_out"
+eq "newer green run of the same workflow+branch resolves" resolved "$(st "$s_green")"
+eq "run that passed on re-run resolves" resolved "$(st "$s_rerun")"
+eq "deleted branch in a complete branch list resolves" resolved "$(st "$s_gone")"
+eq "current failure stays open" open "$(st "$s_current")"
+eq "out-of-window run superseded by a reported newer failure resolves" resolved "$(st "$s_renamed")"
+eq "out-of-window failure whose only newer run was cancelled stays open" open "$(st "$s_quiet")"
+eq "out-of-window failure with a newer green run of its workflow+branch resolves" resolved "$(st "$s_release")"
+eq "failed run lookup stays open" open "$(st "$s_missing")"
+eq "evidence from another repo is ignored" open "$(st "$s_foreign")"
+jq -r '.note // ""' "$SIGNAL_DIR/$s_gone.json" | grep -q 'branch no longer exists' && ok "resolution note names the evidence" || bad "missing supersession note: $(jq -c . "$SIGNAL_DIR/$s_gone.json")"
+printf '%s' "$sat_out" | grep -q 'Auto-resolved 5 stale CI signal' && ok "superseded count reported" || bad "missing superseded count: $sat_out"
+eq "only out-of-window runs are looked up" 4 "$(grep -c 'api repos/o/r/actions/runs/' "$SAT_LOG")"
+eq "follow-up history lookups only for out-of-window runs on live branches" 2 "$(grep -c 'actions/workflows/' "$SAT_LOG")"
+
+signal_reopen "$s_renamed" >/dev/null 2>&1
+RALPH_TRIAGE_CI_LIMIT=1 handle_triage_command >/dev/null 2>&1
+eq "current failure past the display limit stays open" open "$(st "$s_current")"
+eq "newer failure that is not reported keeps the older signal open" open "$(st "$s_renamed")"
+
+: > "$SAT_LOG"
+sat_cap_out=$(RALPH_TRIAGE_CI_LOOKUPS=1 handle_triage_command 2>&1)
+eq "lookup cap bounds API calls" 1 "$(grep -c 'api repos/o/r/actions/runs/' "$SAT_LOG")"
+printf '%s' "$sat_cap_out" | grep -q 'deferred 2 CI signal check' && ok "deferred lookups are logged" || bad "missing deferred log: $sat_cap_out"
+
+ev_probe="$TMP/sat-window.json"
+( _TRIAGE_CI_EVIDENCE="$ev_probe"; _triage_current_failed_runs o/r 5 >/dev/null 2>&1 )
+eq "saved window keeps every run" 8 "$(jq '.window | length' "$ev_probe")"
+eq "saved window records reported runs" "[12,5]" "$(jq -c .shown "$ev_probe")"
+eq "saved window records the complete branch list" '["main","feature/live","quiet"]' "$(jq -c .live "$ev_probe")"
+rm -f "$ev_probe"
+( _TRIAGE_CI_EVIDENCE="$ev_probe"; _triage_current_failed_runs o/r 5 autofix >/dev/null 2>&1 )
+[[ ! -e "$ev_probe" ]] && ok "autofix never writes a window file" || bad "autofix wrote $ev_probe"
+unset RALPH_TARGETS SIGNAL_DIR SIGNAL_ARCHIVE_DIR RALPH_TRIAGE_CI_WINDOW
+unset -f gh sat_run sat_sig st
+
 echo "== CI autofix safety: branch naming + push gate + dry-run writes nothing =="
 eq "fix branch is bot-namespaced + deterministic" "ralph/fix-ci-789" "$(triage_ci_branch_name 789)"
 # the push gate is the last line of defense against ever writing a default branch
