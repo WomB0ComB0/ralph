@@ -1559,7 +1559,17 @@ _write_iteration_provider_summary_json() {
     rm -f "$output_tail" "$log_tail" 2>/dev/null || true
 }
 
+_ralph_retired_tool() {
+    case "$1" in
+        jules|jules-cli)
+            log_error "Jules is read-only. Use 'ralph tasks --help' for background work or choose a local executor such as --tool codex."
+            return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 run_ai_with_fallback() {
+    _ralph_retired_tool "$1" && return 2
     local tool="$1" role="$2" prompt="$3" log="$4" out="$5"
     local attempts="${AI_RETRY_ATTEMPTS:-3}" delay="${AI_RETRY_BASE_DELAY:-5}"
     local -a chain=(); mapfile -t chain < <(build_model_chain "$tool" "$role")
@@ -2334,6 +2344,7 @@ main() {
     # Dependency check runs HERE (not in ralph.sh) so it only gates the iterating path:
     # --help/--version/--init/--setup/--test/--review and the read-only subcommands have
     # already exited above, and TOOL is now known so the correct AI tool is verified.
+    _ralph_retired_tool "${TOOL:-}" && exit 2
     check_dependencies || exit 1
 
     # Fail loudly NOW if there is no agent-instructions file — otherwise every iteration
