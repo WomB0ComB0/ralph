@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# Real dispatcher, queue, Git snapshot and patch checks. Only providers are fakes.
+set -euo pipefail
+R=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home" XDG_STATE_HOME="$tmp/state" RALPH="$R/ralph.sh"
+mkdir "$HOME" "$tmp/bin" "$tmp/repo"
+export PATH="$tmp/bin:$PATH" JULES_API_KEY=never-pass-jules GH_TOKEN=never-pass-github
+cd "$tmp/repo"
+git init -qb main
+git config user.email nobody@example.invalid
+git config user.name test
+git remote add origin git@github.com:acme/app.git
+echo 'print(1)' > main.py
+echo 'print(2)' > second.py
+echo 'touch EXECUTED' > .ralphrc
+ln -s main.py linked
+git add .
+git commit -qm init
+cat > "$tmp/bin/fake" <<'PY'
+#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+args = sys.argv[1:]
+home = pathlib.Path.home()
+mode = (home/'mode').read_text()
+sid = '11111111-1111-1111-1111-111111111111'
+url = 'https://github.com/acme/app/pull/23'
+assert 'JULES_API_KEY' not in os.environ
+assert not any('never-pass' in a or 'TASK_BODY' in a for a in args)
+if pathlib.Path(sys.argv[0]).name == 'curl':
+    assert 'GH_TOKEN' not in os.environ and args[0]=='-q' and '--noproxy' in args
+    assert args[-1].startswith('http://127.0.0.1:11434/api/')
+    data = json.load(sys.stdin)
+    if args[-1].endswith('/show'):
+        print(json.dumps({'remote_host':'https://invalid'} if mode=='cloud' else {'details':{'format':'gguf'}}))
+        sys.exit()
+    assert 'TASK_BODY' in str(data) and 'print(1)' in str(data) and 'print(2)' not in str(data)
+    assert 'DIRTY' not in str(data) and 'touch EXECUTED' not in str(data)
+    edits = [dict(path='main.py',before='print(1)',after='print(3)')]
+    if mode=='escape': edits[0]['path']='../outside'
+    if mode=='wrong': edits[0]['before']='mismatch'
+    if mode=='syntax': edits[0]['after']='print('
+    if mode=='nothing': edits=[]
+    if mode=='slow': time.sleep(.6)
+    print(json.dumps(dict(done=True,message=dict(content=json.dumps(dict(edits=edits))))))
+    sys.exit()
+assert os.environ.get('GH_TOKEN')=='never-pass-github'
+if args[:2]==['agent-task','create']:
+    assert '--repo' in args and 'acme/app' in args and 'main' in args and '-' in args
+    task=sys.stdin.read()
+    assert 'TASK_BODY' in task and 'DIRTY' not in task and 'print(1)' not in task
+    with (home/'sent').open('a') as f: f.write('1\n')
+    if mode=='failed':
+        print('TASK_BODY never-pass-github',file=sys.stderr)
+        sys.exit(1)
+    if mode=='ambiguous':
+        print('job job123 queued. View progress: https://github.com/copilot/agents')
+    elif mode=='bad-url':
+        print('https://github.com/other/app/pull/23')
+    elif mode=='pr-only':
+        print(url)
+    else:
+        print(url+'/agent-sessions/'+sid)
+elif args[:2]==['agent-task','view']:
+    assert sid in args
+    print(json.dumps(dict(id=sid,state='in_progress' if mode=='pending' else 'completed',
+        repository='acme/app',pullRequestNumber=23,pullRequestUrl=url if mode!='mismatch' else url+'0')))
+elif args[0]=='api' and 'repos/acme/app/pulls/23' in args:
+    if mode=='offline': sys.exit(1)
+    repo={'full_name':'acme/app'}
+    print(json.dumps(dict(number=23,html_url=url,state='open',merged=False,changed_files=int(mode!='empty'),
+        base=dict(ref='main' if mode!='wrong-base' else 'other',repo=repo),
+        head=dict(ref='copilot/solution',repo=repo,sha='a'*40))))
+else:
+    raise RuntimeError('unexpected invocation')
+PY
+chmod +x "$tmp/bin/fake"
+ln -s fake "$tmp/bin/gh"
+ln -s fake "$tmp/bin/curl"
+python3 -ISB - <<'PY'
+import json, os, subprocess, time
+from pathlib import Path
+
+passed=0
+home=Path.home()
+def check(test, what):
+    global passed
+    if not test: raise AssertionError(what)
+    passed+=1
+
+def mode(value):
+    (home/'mode').write_text(value)
+
+def call(*args, fail=False, raw=False):
+    p=subprocess.run([os.environ['RALPH'],'tasks',*args],input='TASK_BODY\n',capture_output=True,text=True,timeout=12)
+    check(('TASK_BODY' not in p.stdout+p.stderr and 'never-pass' not in p.stdout+p.stderr), 'redacted')
+    check((p.returncode!=0)==fail, (args,p.returncode,p.stdout[:260],p.stderr[:260]))
+    if not fail: return p.stdout if raw else json.loads(p.stdout)
+
+local=['submit','--provider','ollama','--model','coder','--file','main.py']
+remote=['submit','--provider','copilot','--repo','acme/app','--base','main']
+mode('ok')
+call(*local,'--file','../outside',fail=True)
+call(*local,'--file','linked',fail=True)
+call(*local,'--file','.ralphrc',fail=True)
+call(*local,'--model','other',fail=True)
+call(*remote[:-1],'--danger',fail=True)
+call(*remote[:4],'other/app','--base','main',fail=True)
+call('status','../a',fail=True)
+Path('main.py').write_text('DIRTY\n')
+a=call(*local)
+check(a['state']=='queued' and call(*local)['id']==a['id'],'stable local ID')
+check(call('list')[0]['id']==a['id'],'queue list')
+check(call('worker','--provider','ollama','--once')['state']=='patch_ready','timer')
+patch=call('diff',a['id'],raw=True)
+check('-print(1)' in patch and '+print(3)' in patch,'patch from HEAD')
+check(Path('main.py').read_text()=='DIRTY\n','failed to isolate checkout')
+subprocess.run(['git','apply','--cached','--check'],input=patch,text=True,check=True)
+call('run',a['id'],fail=True)
+for m in ('escape','wrong','nothing','syntax','cloud'):
+    mode(m)
+    t=call(*local,'--key',m)
+    call('run',t['id'],fail=True)
+    check(call('status',t['id'])['state']=='failed',m)
+    call('diff',t['id'],fail=True)
+mode('slow')
+t=call(*local,'--key','concurrent')
+p=subprocess.Popen([os.environ['RALPH'],'tasks','run',t['id']],stdout=subprocess.PIPE)
+for i in range(100):
+    if call('status',t['id'])['state']=='running': break
+    time.sleep(.01)
+call('run',t['id'],fail=True)
+check(p.wait(5)==0,'worker finishes')
+mode('ok')
+r=call(*remote,'--key','ticket')
+call(*local,'--key','ticket',fail=True)
+call('run',r['id'],fail=True)
+call('worker','--provider','copilot','--once',fail=True)
+check(not (home/'sent').exists(),'dispatch must be explicit')
+check(call('run',r['id'],'--apply')['state']=='submitted','cloud submitted')
+check(call(*remote,'--key','ticket')['id']==r['id'],'dedup across runs')
+call('run',r['id'],'--apply',fail=True)
+mode('pending')
+check(call('check',r['id'])['state']=='in_progress','processing')
+for m in ('offline','mismatch','wrong-base','empty'):
+    mode(m)
+    call('check',r['id'],fail=True)
+    check(call('status',r['id'])['state']!='pr_open',m)
+mode('ok')
+ready=call('check',r['id'])
+check(ready['state']=='pr_open' and ready['pr']==23 and ready['head']=='a'*40,'actual PR')
+check((home/'sent').read_text()=='1\n','poll never resubmits')
+for m in ('failed','ambiguous','bad-url','pr-only'):
+    mode(m)
+    r=call(*remote,'--key',m)
+    call('run',r['id'],'--apply',fail=True)
+    check(call('status',r['id'])['state']=='uncertain',m)
+    call('run',r['id'],'--apply',fail=True)
+    mode('ok')
+    check(call('check',r['id'],'--session','11111111-1111-1111-1111-111111111111')['state']=='pr_open','adopt after review')
+check((home/'sent').read_text()=='1\n'*5,'one create attempt per remote task')
+x=call(*remote,'--key','cancel')
+check(call('cancel',x['id'])['state']=='cancelled','cancel before dispatch')
+call('run',x['id'],'--apply',fail=True)
+call('forget',x['id'],fail=True)
+call('forget',x['id'],'--apply')
+call('status',x['id'],fail=True)
+check(not Path('EXECUTED').exists(),'bypass project config')
+check(not Path('../outside').exists(),'path confinement')
+check(Path('main.py').read_text()=='DIRTY\n','original checkout unchanged')
+print(f'TOTAL: {passed} passed, 0 failed')
+PY
