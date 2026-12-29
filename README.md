@@ -228,6 +228,25 @@ Supported AI tools:
 | `jules-cli` | Asynchronous Jules CLI executor. Uses the authenticated local `jules` CLI, persists the remote session ID, and pulls/applies completed results. |
 | `copilot` | Available through the Copilot subcommands below. |
 
+### Adaptive harness
+
+The coding loop defaults to `--harness fast`. Opt into `--harness adaptive`
+to add short, reviewed guidance selected from the role, test layout and the
+previous iteration. Neither mode launches experiments or changes permissions.
+
+```bash
+ralph harness list
+ralph harness plan --trigger verify_fail
+ralph harness trace
+ralph harness propose
+ralph --harness adaptive --once
+```
+
+The first four commands inspect state. The last runs one normal coding
+iteration. [The harness guide](docs/HARNESS.md) covers offline evaluation,
+private suites, explicit promotion and rollback. A passing experiment never
+changes a live policy on its own.
+
 ### Persistent personal agents
 
 `ralph agent` turns selected local events into a private review queue. It can

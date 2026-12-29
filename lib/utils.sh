@@ -1147,6 +1147,8 @@ ${_RALPH_COLOR_YELLOW}Options:${_RALPH_COLOR_NC}
     ${_RALPH_COLOR_GREEN}-v, --version${_RALPH_COLOR_NC}            Print version (git describe) and exit
     ${_RALPH_COLOR_GREEN}-i, --interactive${_RALPH_COLOR_NC}        Pause for user input between iterations
     ${_RALPH_COLOR_GREEN}--resume${_RALPH_COLOR_NC}                Resume from last checkpoint
+    ${_RALPH_COLOR_GREEN}--harness${_RALPH_COLOR_NC} MODE         fast (default) or adaptive guidance
+    ${_RALPH_COLOR_GREEN}harness${_RALPH_COLOR_NC} COMMAND        Inspect plans, evaluate proposals, promote or roll back
     ${_RALPH_COLOR_GREEN}--diff-context${_RALPH_COLOR_NC}          Include recent git diffs in context
     ${_RALPH_COLOR_GREEN}--context${_RALPH_COLOR_NC} FILE          Add file to context (repeatable)
     ${_RALPH_COLOR_GREEN}--sandbox${_RALPH_COLOR_NC}               Run in Docker sandbox (requires Docker)
@@ -1318,6 +1320,19 @@ parse_arguments() {
                 ;;
             --resume)
                 export RESUME_FLAG=true
+                shift
+                ;;
+            --harness|--harness=*)
+                if [[ "$1" == --harness ]]; then
+                    RALPH_HARNESS_MODE="${2:-}"
+                    shift
+                else
+                    RALPH_HARNESS_MODE="${1#*=}"
+                fi
+                case "$RALPH_HARNESS_MODE" in
+                    fast|adaptive) export RALPH_HARNESS_MODE ;;
+                    *) log_error "--harness requires fast or adaptive"; exit 1 ;;
+                esac
                 shift
                 ;;
             --diff-context)
