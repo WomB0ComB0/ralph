@@ -164,7 +164,13 @@ def main(argv):
     parser.add_argument("--repo", required=True)
     parser.add_argument("--refresh", action="store_true", help="bypass the 15-minute cache")
     parser.add_argument("--once", action="store_true", help="one bounded scan (default)")
+    for name in ("learn", "sync", "publish", "beads", "apply"):
+        parser.add_argument("--" + name, action="store_true")
+    parser.add_argument("--resolve", action="append", default=[], metavar="CTI_KEY")
     args = parser.parse_args(argv)
+    effects = args.publish or args.beads or args.learn or args.sync
+    if args.apply != effects or (args.resolve and not args.publish) or (effects and args.command != "scan"):
+        parser.error("effects require named intent and apply")
     if args.command != "scan" and (args.refresh or args.once):
         parser.error("scan options")
     repo = args.repo
@@ -177,7 +183,7 @@ def main(argv):
         owner, name = repo.split("/")
         root = private(private(base / owner) / name)
         if args.command == "scan":
-            doc = scan(root, repo, cfg, asset, args.refresh)
+            doc = scan(root, repo, cfg, asset, args.refresh or effects)
         else:
             doc = read_json(root / "brief.json")
             replay(doc, cfg, repo)
@@ -187,6 +193,16 @@ def main(argv):
             print(rendered, end="")
         else:
             print(f'cti: {len(doc["findings"])} findings, {len(doc["incomplete"])} gaps. See {root}/brief.md')
+        if effects:
+            import cti_actions
+            if args.learn or args.sync:
+                directory = private(base.parent / "signals")
+                for entry in directory.glob("*.json"):
+                    regular(entry)
+            # Recheck operator scope and inventory just before leaving the local boundary.
+            if policy(args.config, repo) != (cfg, asset) or cti_assets.inventory(asset)[0] != doc["assets"]:
+                return 75
+            return cti_actions.apply(args, doc)
     return 0
 
 
