@@ -13,6 +13,7 @@ python3 -IB - "$R/lib" <<'PY'
 from contextlib import closing
 from pathlib import Path
 import sys
+import json
 from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 import agent
@@ -94,5 +95,75 @@ with closing(store.connect()) as db:
     # The oldest event is still observed. Its newer seen time protects it.
     check([r[0] for r in db.execute('SELECT seq FROM events ORDER BY seq LIMIT 2')] == [1, 6])
     check(db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok')
+# A bounded page is incomplete until the end of the same listing. It is
+# eligible at the next tick, even one second later. Corrupt files still back off.
+def add_signal(number):
+    key = f"sig-{number:04d}"
+    file = folder / (key + ".json")
+    file.write_text(json.dumps(dict(schema_version=1, theme_key=key, status="open",
+                                    severity="low", frequency=1, regressed=False)))
+    return file
+
+folder = Path('more/.ralph/artifacts/signals')
+folder.mkdir(parents=True)
+agent.execute(['project', 'add', 'more', str(Path('more').absolute()), '--sources', 'signals'], now=now)
+def more(command):
+    return agent.execute([command, '--project', 'more'], now=now)
+
+def source():
+    return more('stats')['sources']['signals']
+
+for i in range(64):
+    add_signal(i)
+now += 1
+check(more('tick')['gaps'] == [] and source()['last_complete'] == now)
+# Warm duplicate observations are one identity read and one freshness update.
+now += 1
+with closing(store.connect()) as db, store.transaction(db, now):
+    statements = []
+    db.set_trace_callback(statements.append)
+    check(store.ingest(db, 'more', now) == 0)
+    check(sum('SELECT uid,kind,seen,seq' in x for x in statements) == 1)
+    check(sum('UPDATE events SET seen=' in x for x in statements) == 1)
+add_signal(64)
+now += 1
+check(more('tick')['gaps'] == ['signals'])
+check(source()['cursor'] == 64 and source()['failures'] == source()['retry_at'] == 0)
+with patch.object(store.agent_sources, '_read', wraps=store.agent_sources._read) as reads:
+    now += 1
+    check(more('tick')['added'] == 1 and reads.call_count == 1)
+check(source()['last_complete'] == now and source()['cursor'] == 0)
+
+# A changed listing cannot use the tail of an older listing as a complete scan.
+now += 1
+check(more('tick')['gaps'] == ['signals'])
+add_signal(65)
+now += 1
+check(more('tick')['gaps'] == ['signals'] and source()['last_complete'] == now - 2)
+check(source()['failures'] == 0 and source()['cursor'] == 0)
+now += 1
+check(more('tick')['gaps'] == ['signals'])
+now += 1
+check(more('tick')['gaps'] == [] and source()['last_complete'] == now)
+
+bad = add_signal(0)
+bad.write_text('{')
+now += 1
+check(more('tick')['gaps'] == ['signals'] and source()['retry_at'] == now + 60)
+add_signal(0)
+now += 60
+check(more('tick')['gaps'] == ['signals'] and source()['last_complete'] == now - 61)
+for i in range(66, 1024):
+    add_signal(i)
+for page in range(16):
+    now += 1
+    check(more('tick')['gaps'] == (['signals'] if page < 15 else []))
+    check(source()['cursor'] == (page + 1) * 64 % 1024 and source()['failures'] == 0)
+check(source()['last_complete'] == now and more('stats')['events']['signal.open'] == 1024)
+# The independent listing cap remains a hard coverage gap.
+add_signal(1024)
+now += 1
+check(more('tick')['gaps'] == ['signals'] and source()['retry_at'] > now)
+
 print(f'TOTAL: {passed} passed, 0 failed')
 PY

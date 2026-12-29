@@ -108,9 +108,12 @@ def policy(path, repo):
     return cfg, asset
 
 
-def collect(repo, cfg, assets, gaps):
-    rows, incomplete = cti_feeds.collect(repo, assets, cfg["feeds"])
+def collect(repo, cfg, assets, gaps, previous=None):
+    rows, incomplete = cti_feeds.collect(repo, assets, cfg["feeds"], previous=previous)
     gaps.update(incomplete)
+    if previous and "custom" not in previous["incomplete"]:
+        rows.extend(r for r in previous["evidence"] if r["source"] == "custom")
+        return project(rows, repo, cfg, assets, gaps)
     for src in cfg["custom"]:
         try:
             data = cti_feeds.fetch(src["url"])
@@ -122,7 +125,7 @@ def collect(repo, cfg, assets, gaps):
     return project(rows, repo, cfg, assets, gaps)
 
 
-def replay(doc, cfg, repo):
+def _validate_snapshot(doc, cfg, repo):
     require(doc.keys() == {"schema_version", "repo", "policy", "assets", "evidence",
                            "incomplete", "collected_at", "findings"})
     require(doc["schema_version"] == 1 and doc["repo"] == repo and doc["policy"] == digest(cfg))
@@ -133,6 +136,11 @@ def replay(doc, cfg, repo):
     when = dt.datetime.strptime(doc["collected_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.UTC)
     age = (dt.datetime.now(dt.UTC) - when).total_seconds()
     require(age >= 0)
+    return age
+
+
+def replay(doc, cfg, repo):
+    age = _validate_snapshot(doc, cfg, repo)
     computed = correlate(doc["evidence"], doc["assets"], repo, cfg)
     require(digest(computed) == digest(doc["findings"]))
     return age
@@ -141,18 +149,29 @@ def replay(doc, cfg, repo):
 def scan(root, repo, cfg, asset, refresh):
     assets, complete = cti_assets.inventory(asset)
     path = root / "brief.json"
+    reuse = None
+    policy_key = digest(cfg)
     if not refresh and path.exists():
         previous = read_json(path)
-        if previous.get("policy") == digest(cfg):
+        if previous.get("policy") == policy_key:
             age = replay(previous, cfg, repo)
-            if age < TTL and complete and not previous["incomplete"] and previous["assets"] == assets:
-                return previous
+            if age < TTL and complete and previous["assets"] == assets:
+                if not previous["incomplete"]:
+                    return previous
+                if not {"inventory", "packages"}.intersection(previous["incomplete"]):
+                    reuse = previous
     gaps = set() if complete else {"inventory"}
-    rows = collect(repo, cfg, assets, gaps)
-    doc = dict(schema_version=1, repo=repo, policy=digest(cfg), assets=assets, evidence=rows,
-               collected_at=dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-               incomplete=sorted(gaps), findings=correlate(rows, assets, repo, cfg))
-    replay(doc, cfg, repo)
+    rows = collect(repo, cfg, assets, gaps, reuse)
+    # Preserve the oldest collection time. Repeated partial retries must
+    # never extend the lifetime of other sources or cache a failed adapter.
+    stamp = reuse["collected_at"] if reuse else dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    doc = dict(schema_version=1, repo=repo, policy=policy_key, assets=assets, evidence=rows,
+               collected_at=stamp, incomplete=sorted(gaps), findings=correlate(rows, assets, repo, cfg))
+    if refresh:
+        # All external effects force a fresh collection and a second evidence check.
+        replay(doc, cfg, repo)
+    else:
+        _validate_snapshot(doc, cfg, repo)
     # A fresh scan invalidates review artifacts, even when the model is unavailable.
     for name in ("review.json", "detections.json"):
         prior = root / name

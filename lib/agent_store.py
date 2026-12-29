@@ -50,6 +50,11 @@ CREATE INDEX IF NOT EXISTS pending ON outbox(project,feedback,withdrawn,id);
 # Keep each rolling window in eviction order, separate from pending work.
 # These are additive, so older v1 clients can continue to read/write the DB.
 INDEXES = """
+CREATE TABLE IF NOT EXISTS source_pages (
+    project TEXT NOT NULL, source TEXT NOT NULL, generation TEXT NOT NULL,
+    PRIMARY KEY(project,source),
+    FOREIGN KEY(project,source) REFERENCES sources(project,source) ON DELETE CASCADE
+);
 CREATE INDEX IF NOT EXISTS event_history ON events(project,seen,seq) WHERE processed IS NOT NULL;
 CREATE INDEX IF NOT EXISTS delivery_history ON outbox(project,id)
     WHERE feedback IS NOT NULL OR withdrawn IS NOT NULL;
@@ -193,10 +198,33 @@ def check_root(p):
     return root
 
 
+def observe(db, name, now, events):
+    """Read one bounded page of event identities and refresh its retention order in bulk."""
+    if not events:
+        return 0
+    ids = [event[1] for event in events]
+    require(len(ids) <= 256, "source page too large")
+    marks = ",".join("?" for _ in ids)
+    known = {r["uid"]: r for r in db.execute(
+        f"SELECT uid,kind,seen,seq FROM events WHERE project=? AND uid IN ({marks})", (name, *ids))}
+    changed = [r["seq"] for r in known.values() if r["seen"] < now]
+    if changed:
+        marks = ",".join("?" for _ in changed)
+        db.execute(f"UPDATE events SET seen=? WHERE seq IN ({marks})", (now, *changed))
+    added = 0
+    for kind, uid, evidence in events:
+        if uid in known:
+            require(known[uid]["kind"] == kind, "event ID previously used for a different kind")
+        else:
+            added += enqueue(db, name, now, kind, uid, evidence)
+    return added
+
+
 def ingest(db, name, now):
     p = project(db, name)
     root = check_root(p)
-    due = db.execute("""SELECT source,cursor,failures,retry_at,last_complete FROM sources
+    due = db.execute("""SELECT source,cursor,failures,retry_at,last_complete,generation
+                        FROM sources LEFT JOIN source_pages USING(project,source)
                         WHERE project=? AND retry_at<=?""", (name, now)).fetchall()
     if not due:
         return 0
@@ -206,20 +234,34 @@ def ingest(db, name, now):
     if depth > MAX_PENDING - 256:
         return 0
     cursors = {row["source"]: row["cursor"] for row in due}
-    events, gaps = agent_sources.collect(root, set(cursors), cursors, expected_root=(p["device"], p["inode"]))
+    pages = {r["source"]: r["generation"] for r in due if r["generation"] is not None}
+    events, gaps = agent_sources.collect(root, set(cursors), cursors, pages=pages,
+                                        expected_root=(p["device"], p["inode"]))
     check_root(p)
-    added = sum(enqueue(db, name, now, *event) for event in events)
+    added = observe(db, name, now, events)
     for prior in due:
         source = prior["source"]
         if cursors[source] is None:
-            if prior["last_complete"] is None and not prior["failures"]:
+            if (prior["last_complete"] is None and not prior["failures"]
+                    and not prior["cursor"] and prior["generation"] is None):
                 continue
             gaps.append(source)
             cursors[source] = 0
         if source in gaps:
+            pages.pop(source, None)
+        if source in pages and pages[source] != prior["generation"]:
+            db.execute("INSERT OR REPLACE INTO source_pages VALUES(?,?,?)", (name, source, pages[source]))
+        elif source not in pages and prior["generation"] is not None:
+            db.execute("DELETE FROM source_pages WHERE project=? AND source=?", (name, source))
+        if source in gaps:
             db.execute("""UPDATE sources SET cursor=?,retry_at=?+min(3600,60 << failures),
                           failures=min(6,failures+1) WHERE project=? AND source=?""",
                        (cursors[source], now, name, source))
+        elif source in pages:
+            # Regular pagination is due at the next tick. Keep last_complete
+            # unchanged until every page of a stable listing has succeeded.
+            db.execute("""UPDATE sources SET cursor=?,failures=0,retry_at=0
+                          WHERE project=? AND source=?""", (cursors[source], name, source))
         elif (prior["cursor"] != cursors[source] or prior["failures"] or prior["retry_at"]
               or prior["last_complete"] != now):
             db.execute("""UPDATE sources SET cursor=?,failures=0,retry_at=0,last_complete=?
@@ -292,7 +334,9 @@ def goal(db, args, now):
 
 def gaps(db, name):
     return [r[0] for r in db.execute(
-        "SELECT source FROM sources WHERE project=? AND failures>0 ORDER BY source", (name,))]
+        """SELECT source FROM sources LEFT JOIN source_pages USING(project,source)
+           WHERE project=? AND (failures>0 OR cursor>0 OR generation IS NOT NULL)
+           ORDER BY source""", (name,))]
 
 
 def stats(db, name):

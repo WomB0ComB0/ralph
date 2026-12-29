@@ -235,9 +235,14 @@ A five-minute cron example follows. Nothing is installed automatically.
   There are at most 32 projects and 65,536 SQLite pages across the database.
 - Each enabled source inspects up to 1,024 directory entries, 64 files and
   8 MiB per attempt. Files must be regular, unlinked elsewhere and at most
-  128 KiB each (2 MiB for CTI). Truncated scans report a gap and rotate through
-  the bounded listing on retry. A larger or constantly changing directory can
-  leave records unseen. This is a snapshot reader, not a complete audit log.
+  128 KiB each (2 MiB for CTI). A file or byte limit leaves a gap and a cursor.
+  Healthy pages continue on the next tick with zero retry delay. For example,
+  65 small files take two ticks and 1,024 take sixteen. A complete pass requires
+  a stable list of names across pages. Changes during a pass keep the gap open
+  until a clean pass starts at the beginning and finishes. Completion records
+  coverage of those names over time, without claiming an atomic snapshot.
+  Invalid records and directory listings above the 1,024-entry cap still cause
+  backoff. Entries beyond that cap may stay unseen.
 - To retire a closed goal and its cards use `goal forget NAME --project app --apply`.
   To block access use `project revoke app`. Reuse of that identity or directory
   requires `project forget app --apply` after revocation. This deletes the

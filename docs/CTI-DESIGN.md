@@ -120,7 +120,8 @@ an independently configured trusted service.
 `findings[].evidence` indexes `evidence` with zero-based positions. The
 first row supports the primary claim. Related rows corroborate the CVE or
 contribute scoring evidence. `evidence_digest` commits to the selected pin and
-source projections. The collection timestamp applies to all projections.
+source projections. The collection timestamp records the oldest collection in
+the snapshot, including reused evidence on partial retries.
 A verified match has a numeric pin in a supported advisory range or a matching
 OSV version query, plus the same CVE in KEV or NVD. The second source confirms
 the identifier. It need not independently confirm the package range. Standalone
@@ -132,6 +133,13 @@ for KEV or a malware advisory, 10 each for direct and runtime/workflow context,
 
 **Limits.** A single private snapshot per target doubles as a 15-minute cache.
 Each output is at most 2 MiB. New collections invalidate derived drafts.
+A partial scan retries incomplete source groups after replaying the prior
+snapshot and checking the same policy and inventory. New package CVEs trigger
+fresh corroboration queries. Partial retries retain the original cache deadline.
+Forced refresh and external actions always bypass cached projections.
+Opt-in OSV sends up to 1,024 distinct eligible package pins in batches of 100.
+A pass allows three extra batch requests for continuation tokens. Unfinished
+pages, unsupported identifiers and failed requests leave an explicit gap.
 Each HTTPS read permits 4 MiB and eight seconds. A custom parser accepts 1 MiB
 and 500 projected claims. Inventory visits at most 20,000 entries, 12 levels,
 128 recognized files, 2 MiB per file and 8 MiB total, yielding up to 1,024
