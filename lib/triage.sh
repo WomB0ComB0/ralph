@@ -77,28 +77,25 @@ _triage_sanitize_untrusted() {
 # the harness that governs it. A no-op for every other repo (guarded on the
 # ralph.sh + execute_iteration signature, so a target's unrelated lib/ is untouched).
 _triage_strip_self_control_surface() {
-    local work="${1:-}" repo="${2:-}" p
+    local work="${1:-}" repo="${2:-}"
     # Identify the harness from its original tree. The provider might have
     # deleted or staged changes to either of the signature files.
     [[ -n "$work" ]] || return 0
     git -C "$work" cat-file -e HEAD:ralph.sh 2>/dev/null || return 0
     git -C "$work" grep -q -F execute_iteration HEAD -- lib/engine.sh 2>/dev/null || return 0
-    # Revert per-path: `git checkout -- a b c` is all-or-nothing (one pathspec that
-    # doesn't exist in an older self-commit would abort reverting the others), so
-    # check out each path independently. `git clean` is per-path safe (exits 0
-    # regardless) and is what removes NEWLY injected files under these paths — the
-    # primary attack vector.
-    # .github is in this list unconditionally: workflow autofix mode may let an agent edit CI
-    # definitions on a TARGET repo, but Ralph's own workflows are part of the surface that decides
-    # what Ralph does, so they stay off-limits even when that mode is on.
-    ( cd "$work" || exit 0
-      # native/ holds C source that `scripts/build-agent-client` compiles into a binary the
-      # operator runs, so an agent edit there is as much a control-surface change as one in lib/.
-      for p in ralph.sh lib native scripts tests install.sh benchmark.sh benchmark_analyzer.py .ralphrc ralph.json ralph.targets .github; do
-          git checkout HEAD -- "$p" 2>/dev/null || true
-      done
-      git clean -fd -- lib native scripts tests install.sh benchmark.sh benchmark_analyzer.py .ralphrc ralph.json ralph.targets .github 2>/dev/null || true
-    ) || true
+    # Restore the original index before removing previously staged additions.
+    # A single NUL-delimited batch restores only dirty tracked files, including
+    # deletions. Older checkouts need not contain every protected path.
+    local -a protected=(ralph.sh lib native scripts tests install.sh benchmark.sh benchmark_analyzer.py .ralphrc ralph.json ralph.targets .github)
+    (
+        set -o pipefail
+        cd "$work" || exit 1
+        git reset --quiet HEAD -- "${protected[@]}" || exit 1
+        git clean -qfd -- "${protected[@]}" || exit 1
+        git ls-files -mz -- "${protected[@]}" | git checkout-index -fz --stdin || exit 1
+        status=$(git status --porcelain -- "${protected[@]}") || exit 1
+        [[ -z "$status" ]]
+    ) || { log_error "[$repo] cannot establish a clean Ralph control surface."; return 1; }
     log_warning "[$repo] target looks like the Ralph harness — discarded changes to its own control surface (lib/, native/, ralph.sh, scripts/, tests/, install.sh, benchmark*, .github/, config/allowlist)."
 }
 
@@ -1059,7 +1056,9 @@ _triage_apply_fix() {
     local pre_filter_status="" post_filter_status=""
     pre_filter_status=$(cd "$work" && git status --porcelain 2>/dev/null || true)
     _triage_filter_ci_churn "$work"
-    _triage_strip_self_control_surface "$work" "$repo"
+    _triage_strip_self_control_surface "$work" "$repo" || {
+        _triage_apply_fix_return "$RALPH_TRIAGE_RC_QUALITY_REJECT"; return $?
+    }
     post_filter_status=$(cd "$work" && git status --porcelain 2>/dev/null || true)
 
     if [[ -z "$post_filter_status" ]]; then
@@ -1277,7 +1276,7 @@ triage_resolve_reviews() {
         && git checkout -- package.json package-lock.json yarn.lock pnpm-lock.yaml bun.lock 2>/dev/null; \
         git clean -f -- package-lock.json yarn.lock pnpm-lock.yaml bun.lock 2>/dev/null; \
         git checkout -- .github 2>/dev/null; git clean -fd -- .github 2>/dev/null ) || true
-    _triage_strip_self_control_surface "$work" "$repo"
+    _triage_strip_self_control_surface "$work" "$repo" || return 1
     if [[ -z "$(cd "$work" && git status --porcelain 2>/dev/null)" ]]; then
         log_warning "[$repo#$pr] agent produced no changes — conversations left OPEN (not resolved)."
         return 0
