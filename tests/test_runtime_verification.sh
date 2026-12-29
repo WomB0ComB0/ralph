@@ -21,6 +21,11 @@ TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 
 mkdir -p "$TMP/bin" "$TMP/proj" "$TMP/outside"
 PATH="$TMP/bin:$PATH"; export PATH
+# run_runtime_command starts a login shell. Some /etc/profile files reset PATH,
+# so explicitly restore the fixture first instead of running the host's npm.
+export HOME="$TMP/home" RALPH_TEST_BIN="$TMP/bin"
+mkdir -p "$HOME"
+printf '%s\n' 'export PATH="$RALPH_TEST_BIN:$PATH"' >"$HOME/.bash_profile"
 
 cat > "$TMP/proj/package.json" <<'JSON'
 {

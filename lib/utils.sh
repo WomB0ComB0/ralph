@@ -1157,6 +1157,7 @@ ${_RALPH_COLOR_YELLOW}Options:${_RALPH_COLOR_NC}
     ${_RALPH_COLOR_GREEN}-h, --help${_RALPH_COLOR_NC}              Show this help message
 
 ${_RALPH_COLOR_YELLOW}Commands:${_RALPH_COLOR_NC}
+    ${_RALPH_COLOR_GREEN}agent [SUBCOMMAND]${_RALPH_COLOR_NC}      Persistent local goals, events, memory and review queue
     ${_RALPH_COLOR_GREEN}signal [SUBCOMMAND]${_RALPH_COLOR_NC}     Inspect recurring problems (ls, show, prune)
     ${_RALPH_COLOR_GREEN}skill [SUBCOMMAND]${_RALPH_COLOR_NC}      Inspect proven resolutions (ls, show, global)
     ${_RALPH_COLOR_GREEN}lint${_RALPH_COLOR_NC}                    Knowledge-base health check (gaps / orphaned / stale)

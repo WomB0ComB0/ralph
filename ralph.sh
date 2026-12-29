@@ -14,6 +14,15 @@ done
 SCRIPT_DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
 
 # Consolidated Libraries
+# Keep operator grants separate from project shell configuration.
+if [[ "${1:-}" == agent ]]; then
+    if [[ -x "$SCRIPT_DIR/lib/ralph-fast" ]]; then
+        exec "$SCRIPT_DIR/lib/ralph-fast" "$@"
+    fi
+    shift
+    exec python3 -ISB "$SCRIPT_DIR/lib/agent.py" "$@"
+fi
+
 # shellcheck source=lib/utils.sh
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/utils.sh"
