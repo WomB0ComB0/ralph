@@ -87,3 +87,83 @@ boundaries. Use private atomic files, finite cache lifetimes and bounded snapsho
 3. Add supervised sandbox review, validated draft detections and an opt-in
    read-only patrol intersection. Test replay, malicious inputs, outages, partial
    windows, concurrent attempts and control-file immutability in tests/run_all.sh.
+
+## Implemented contracts
+
+**Policy.** A single configured identity can be selected implicitly. Multiple
+targets require an exact `--repo`. Keep the policy outside the operator's
+`.ralph/` tree. Never pass a credential in a custom URL. The following is an
+example policy using reserved example names. It enables no inventory upload.
+
+```json
+{
+  "targets": {"acme/widget": "/srv/readonly/widget"},
+  "feeds": ["kev", "ghsa", "nvd", "epss"],
+  "allowed_urls": ["https://feeds.example.org/public.json"],
+  "custom": [{"url": "https://feeds.example.org/public.json", "format": "json"}],
+  "watch": {"acme/widget": ["T1059.001", "sample.example", "192.0.2.1"]}
+}
+```
+
+A JSON feed is an array of objects such as `{"attack":"T1059.001"}`, with one
+typed field from `attack`, `indicator`, `cve` or `ghsa`. STIX bundles
+(`stix`) support 2.1 literal value equality indicators, MITRE technique
+references and CVE references. RSS and Atom (`rss`, `atom`) extract only CVE
+and GHSA IDs from titles. XML declarations that introduce entities and CDATA are
+rejected. Unwatched custom claims are discarded. A watch match indicates a topic
+of interest, never proof of compromise. Feed transport checks every DNS answer,
+connects to a checked numeric address with the original TLS hostname, and
+refuses redirects. These restrictions apply to passive feed reads. Synapse is
+an independently configured trusted service.
+
+**Evidence.** In `brief.json`, `findings[].asset` indexes `assets` and
+`findings[].evidence` indexes `evidence` with zero-based positions. The
+first row supports the primary claim. Related rows corroborate the CVE or
+contribute scoring evidence. `evidence_digest` commits to the selected pin and
+source projections. The collection timestamp applies to all projections.
+A verified match has a numeric pin in a supported advisory range or a matching
+OSV version query, plus the same CVE in KEV or NVD. The second source confirms
+the identifier. It need not independently confirm the package range. Standalone
+GHSAs, OSV mirror IDs, watched IOCs, technique IDs and unpinned versions remain
+leads. Confidence codes 90, 60 and 30 mean corroborated, matching pin and lead.
+They are ordinal labels. Priority sums rounded `3*CVSS + 15*EPSS`, 30 each
+for KEV or a malware advisory, 10 each for direct and runtime/workflow context,
+5 for a matched pin and 60 for an open secret-scanning alert, capped at 100.
+
+**Limits.** A single private snapshot per target doubles as a 15-minute cache.
+Each output is at most 2 MiB. New collections invalidate derived drafts.
+Each HTTPS read permits 4 MiB and eight seconds. A custom parser accepts 1 MiB
+and 500 projected claims. Inventory visits at most 20,000 entries, 12 levels,
+128 recognized files, 2 MiB per file and 8 MiB total, yielding up to 1,024
+observations. Numeric comparisons support simple comma-conjoined bounds.
+Dynamic workflow expressions, general YAML evaluation, dependency solving and
+runtime execution are outside this profile. The operator lock is local. Run one
+publisher per identity. More than 20 verified keys in an action, 500 GitHub
+issues in the lookup, or an ambiguous/edited/closed digest defers publication.
+Signal resolutions and skill approvals remain human decisions. See the
+[operator guide](../README.md#defensive-threat-intelligence) for commands.
+
+**Offline model contract.** Set `RALPH_CTI_IMAGE` to a locally installed,
+audited image by full name and SHA-256 digest. Its entrypoint must contain the
+inference engine and weights, read one prompt on stdin and write only a JSON
+object to stdout. The first pass returns `{"items":[{"ref":0,"focus":"version"}]}`
+with one ordered entry per position, choosing version, reachability or
+provenance. The second pass uses `decision` with retain or challenge instead.
+The maximum is 12 findings, 32 KiB input, 8 KiB output and 60 seconds per
+pass. The Ralph supervisor wraps an output validator. Raw replies stay off
+disk. Docker runs without pulls, host mounts or external networking, with a
+read-only filesystem, no capabilities and CPU, memory and process limits.
+Review suggestions in `review.json` cannot be combined with apply. Match
+`brief_digest` to the current brief before consuming any derived artifact.
+Sigma drafts use `|expand` placeholders. A human must map telemetry fields
+and bind the cited value in a compatible backend before testing.
+
+### References
+
+- [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog)
+- [GitHub global advisory API](https://docs.github.com/en/rest/security-advisories/global-advisories)
+- [OSV batch contract](https://google.github.io/osv.dev/post-v1-querybatch/)
+- [NVD vulnerabilities API](https://nvd.nist.gov/developers/vulnerabilities)
+- [FIRST EPSS](https://www.first.org/epss/api)
+- [Sigma placeholders](https://sigmahq.io/sigma-specification/specification/sigma-rules-specification.html#placeholders)
+- [OWASP SSRF guidance](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)

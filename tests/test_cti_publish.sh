@@ -30,7 +30,7 @@ if mode == "malformed":
 if mode == "oversize":
     sys.exit(print(" " * 2**22))
 if sys.argv[0].endswith("gh"):
-    assert argv == ["api", "graphql", "--hostname", "github.com", "--input", "-"]
+    assert argv == ["api", "graphql", "--hostname", "github.com", "--method", "POST", "--input", "-"]
     request = json.load(sys.stdin)
     query, args = request["query"], request["variables"]
     if "mutation" in query:

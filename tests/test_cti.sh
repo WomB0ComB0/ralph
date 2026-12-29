@@ -117,6 +117,12 @@ for k, fake in [('key','cti:cve:CVE-2026-99999'),('score',999),('citations',[])]
     (root/'brief.json').write_text(json.dumps(doc))
     rejects(cti.main,['report','--repo',repo])
     (root/'brief.json').write_text(json.dumps(brief))
+for record, field, forged in [('assets','version','1.2.4'),('evidence','range','< 3.0.0')]:
+    doc = json.loads((root/'brief.json').read_text())
+    next(r for r in doc[record] if field in r)[field] = forged
+    (root/'brief.json').write_text(json.dumps(doc))
+    rejects(cti.main,['report','--repo',repo])
+    (root/'brief.json').write_text(json.dumps(brief))
 for row in [dict(kev,cve='CVE-foo'),dict(kev,url='https://evil.example'),
             dict(kev,secret='ghp_SENSITIVE'),dict(advisory,cvss=11)]:
     rejects(scan,[row])
@@ -154,4 +160,4 @@ rejects(cti_custom.parse,'rss',b'<!DOCTYPE foo><rss/>')
 PY
 test "$before" = "$(sha256sum .ralphrc src/package.json "$R/ralph.sh" "$R"/lib/*.{sh,py} "$R/scripts/org-patrol")"
 test ! -e EXECUTED
-echo 'TOTAL: 19 passed, 0 failed'
+echo 'TOTAL: 21 passed, 0 failed'

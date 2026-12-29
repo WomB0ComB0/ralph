@@ -108,7 +108,7 @@ _GUIDANCE = ("Human review only. Check current lockfiles against upstream adviso
 
 def _graphql(deadline, query, **variables):
     response = _command(deadline, ["gh", "api", "graphql", "--hostname", "github.com",
-                                    "--input", "-"], {"query": query, "variables": variables})
+                                    "--method", "POST", "--input", "-"], {"query": query, "variables": variables})
     _require(isinstance(response, dict) and "errors" not in response)
     return response["data"]
 

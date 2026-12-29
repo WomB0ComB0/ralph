@@ -169,6 +169,7 @@ def correlate(rows, assets, repo, cfg):
             finding = dict(key=key, type=kind, verified=verified, score=score,
                            confidence=90 if verified else 60 if match else 30,
                            evidence=evidence, asset=index, version_match=match,
+                           evidence_digest=digest([asset, refs]),
                            citations=sorted({x["url"] for x in refs}))
             # Avoid crediting one package's corroboration to a different package.
             k = (key, index, source if index is None else "")
@@ -198,7 +199,8 @@ def markdown(doc):
             if f["asset"] is not None:
                 a = doc["assets"][f["asset"]]
                 pin = a["version"] or "unpinned"
-                path = a["path"]
+                parent, sep, filename = a["path"].rpartition("/")
+                path = defang(parent) + sep + filename
                 relation = {True: "direct", False: "transitive", None: "unknown depth"}[a["direct"]]
                 label += f' — {a["ecosystem"]}/{defang(a["name"])} {pin} in {path} ({relation}, {a["surface"]})'
             support = [doc["evidence"][i] for i in f["evidence"]]
@@ -210,11 +212,11 @@ def markdown(doc):
             if f["asset"] is not None:
                 reasons.append("matched pin" if f["version_match"] else "check version")
             detail = " · " + ", ".join(reasons) if reasons else ""
-            out += [f'- **{f["score"]}/100** ' + chr(96) + label + chr(96) + detail,
+            out += [f'- **{f["score"]}/100** `{label}`{detail}',
                     "  - Evidence " + ", ".join(defang(url) for url in f["citations"])]
             if row["source"] == "code-scanning":
                 out.append("  - Human review only. Select this repository and inspect " +
-                           chr(96) + f'ralph triage --fix-security {row["number"]}' + chr(96) + " in dry mode.")
+                           f'`ralph triage --fix-security {row["number"]}` in dry mode.')
             elif verified:
                 out.append("  - Confirm exposure, review the advisory and test an upgrade in isolation.")
     return "\n".join(out) + "\n"
