@@ -228,6 +228,26 @@ Supported AI tools:
 | `jules-cli` | Asynchronous Jules CLI executor. Uses the authenticated local `jules` CLI, persists the remote session ID, and pulls/applies completed results. |
 | `copilot` | Available through the Copilot subcommands below. |
 
+### Persistent personal agents
+
+`ralph agent` turns selected local events into a private review queue. It can
+remember a future intention, produce periodic project summaries and resume
+pending work after interruption. It runs independently of the coding loop and
+does not load project configuration. Requires Python 3.11+ and SQLite.
+
+```bash
+ralph agent project add app "$(pwd -P)" --sources runs,signals
+ralph agent goal add exits --project app --on run.interrupted --title "Review interrupted work"
+ralph agent goal add check --project app --after 0 --title "Review project health"
+ralph agent tick --project app --once
+ralph agent outbox --project app --text
+```
+
+Run a tick periodically to keep watching. No scheduler or remote action is
+enabled by these commands. See the [operator guide](docs/PERSISTENCE.md) for
+source grants, versioned facts, explicit cross-project comparisons, replaying
+feedback, limits and revocation.
+
 ### Copilot
 
 ```bash
