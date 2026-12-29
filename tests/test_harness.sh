@@ -20,7 +20,7 @@ for flag in ["--network=none", "--pull=never", "--read-only", "--cap-drop=ALL",
              "--security-opt=no-new-privileges", "--user=65534:65534"]:
     assert flag in args
 assert not set(args).intersection(("-v", "--volume", "-e", "--mount", "--privileged"))
-assert "SYNAPSE_TOKEN" not in os.environ
+assert "SYNAPSE_TOKEN" not in os.environ and "--memory=1024m" in args
 d = json.load(sys.stdin)
 assert set(d) == {"input", "guidance", "trial"}
 with open(Path.home() / "calls", "a") as f:

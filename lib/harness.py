@@ -179,6 +179,8 @@ def main():
     q.add_argument("trigger", choices=TRIGGERS)
     q.add_argument("--suite", required=True, type=Path)
     q.add_argument("--image", required=True, help="local sha256 image ID")
+    q.add_argument("--memory-mib", type=int, default=1024, choices=(512, 1024, 2048, 4096, 8192, 16384),
+                   help="container memory limit (default 1024)")
     q.add_argument("--stage", action="store_true", help="put an eligible winner on probation")
     for action in ("promote", "rollback"):
         q = actions.add_parser(action)
@@ -216,7 +218,8 @@ def main():
         signal.signal(signal.SIGHUP, stop)
         matches = [r for r in proposals(metrics()) if r["trigger"] == args.trigger]
         need(matches, "requires a recurring failure in two distinct runs")
-        report = harness_lab.evaluate(args.trigger, args.suite, args.image, matches[0]["runs"])
+        report = harness_lab.evaluate(args.trigger, args.suite, args.image,
+                                      matches[0]["runs"], args.memory_mib)
         if args.stage and report["eligible"]:
             report["receipt"] = harness_store.stage(report)
         return report

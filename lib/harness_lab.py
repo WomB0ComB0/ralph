@@ -62,13 +62,13 @@ def wire(body):
     return payload
 
 
-def execute(image, body, deadline):
+def execute(image, body, deadline, memory_mib):
     """Pass only a small request on stdin. No project mounts, secrets or grader."""
     name = "ralph-eval-" + secrets.token_hex(16)
     env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]}
     args = ["docker", "run", "--name", name, "--rm", "--pull=never", "--network=none",
             "--log-driver=none", "--read-only", "--cap-drop=ALL", "--user=65534:65534",
-            "--security-opt=no-new-privileges", "--memory=1g", "--cpus=1", "--pids-limit=64",
+            "--security-opt=no-new-privileges", f"--memory={memory_mib}m", "--cpus=1", "--pids-limit=64",
             "--tmpfs=/tmp:size=32m,nosuid,nodev", "-i", image]
     end = min(time.monotonic()+PER_TRIAL, deadline)
     need(end > time.monotonic(), "experiment budget exhausted")
@@ -113,7 +113,7 @@ def execute(image, body, deadline):
                     pass
 
 
-def compare(rows, variants, image, deadline):
+def compare(rows, variants, image, deadline, memory_mib):
     # Match tasks, attempts, limits and image. Credit either baseline attempt
     # but require both challenger attempts to solve each protected case.
     scores = {name: [] for name in variants}
@@ -124,7 +124,7 @@ def compare(rows, variants, image, deadline):
             for trial in (1, 2):
                 body = dict(input=row["input"], guidance=guidance, trial=trial)
                 started = time.monotonic()
-                observed = execute(image, body, deadline)
+                observed = execute(image, body, deadline, memory_mib)
                 costs[name].append(round(1000*(time.monotonic()-started)))
                 hits += int(observed == row["sha256"])
             scores[name].append(hits)
@@ -145,7 +145,7 @@ def improves(score):
     return score["wins"] > 0 and score["losses"] == 0
 
 
-def evaluate(trigger, suite, image, runs):
+def evaluate(trigger, suite, image, runs, memory_mib):
     need(re.fullmatch(r"sha256:[0-9a-f]{64}", image), "require a pinned local image ID")
     groups = cases(suite)
     start = plan(trigger, "adaptive")
@@ -160,7 +160,7 @@ def evaluate(trigger, suite, image, runs):
             for guidance in variants.values():
                 wire(dict(input=row["input"], guidance=guidance, trial=2))
     deadline = time.monotonic() + TOTAL_SECONDS
-    validation = compare(groups["validation"], variants, image, deadline)
+    validation = compare(groups["validation"], variants, image, deadline, memory_mib)
     qualified = [k for k in variants if k != "current" and improves(validation[k])]
     winner = None
     holdout = {}
@@ -168,8 +168,9 @@ def evaluate(trigger, suite, image, runs):
         # Freeze the finalist before opening the holdout to the executor.
         winner = min(qualified, key=lambda k: (-validation[k]["wins"], len(variants[k]), k))
         holdout = compare(groups["holdout"], {k: variants[k] for k in ("current", winner)},
-                          image, deadline)
+                          image, deadline, memory_mib)
     return dict(schema=1, trigger=trigger, distinct_runs=runs, image=image, suite=digest(groups),
+                memory_mib=memory_mib, trial_seconds=PER_TRIAL, max_seconds=TOTAL_SECONDS,
                 catalog=digest([CATALOG, ROUTES]), previous=start["trace"]["receipt"],
                 validation=validation, holdout=holdout, winner=winner,
                 eligible=bool(winner and improves(holdout[winner])))
