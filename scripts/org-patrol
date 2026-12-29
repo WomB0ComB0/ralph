@@ -38,6 +38,8 @@ target_count=0
 synapse_rc=""
 preflight_rc=""
 triage_rc=""
+cti_repo="${RALPH_ORG_CTI_REPO:-}"
+cti_rc=""
 resource_rc=""
 resource_ok=""
 resource_warnings=""
@@ -47,7 +49,7 @@ resource_history_file=""
 
 usage() {
     cat <<'EOF'
-Usage: scripts/org-patrol --org ORG [--mode MODE] [--targets-file FILE] [--no-preflight] [--no-synapse-check] [--no-resource-history] [--no-soak-summary]
+Usage: scripts/org-patrol --org ORG [--mode MODE] [--cti-repo OWNER/REPO] [--targets-file FILE] [--no-preflight] [--no-synapse-check] [--no-resource-history] [--no-soak-summary]
 
 MODE values:
   report              read-only triage report (default)
@@ -59,6 +61,7 @@ MODE values:
   fix-security-apply  create PRs for highest code-scanning alert per repo
 
 The target allowlist is refreshed from public, non-archived org repos before triage.
+The optional --cti-repo runs one local read-only pass on a discovered, policy-allowed checkout.
 Code-changing apply modes require --code-write-targets or RALPH_ORG_CODE_WRITE_TARGETS.
 Set RALPH_ORG instead of --org for scheduled/non-interactive runs.
 Resource history is recorded to the patrol log directory by default; set RALPH_ORG_RESOURCE_HISTORY=0 or pass --no-resource-history to disable it.
@@ -82,6 +85,7 @@ normalize_code_write_targets() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --cti-repo) cti_repo="${2:?--cti-repo requires a value}"; shift 2 ;;
         --mode) mode="${2:?--mode requires a value}"; shift 2 ;;
         --mode=*) mode="${1#*=}"; shift ;;
         --org) org="${2:?--org requires a value}"; shift 2 ;;
@@ -159,6 +163,7 @@ write_soak_summary() {
         --arg preflight_rc "$preflight_rc" \
         --arg synapse_enabled "$synapse_check" \
         --arg synapse_rc "$synapse_rc" \
+        --arg cti_rc "$cti_rc" \
         --arg triage_rc "$triage_rc" \
         --arg resource_enabled "$resource_history" \
         --arg resource_rc "$resource_rc" \
@@ -183,6 +188,7 @@ write_soak_summary() {
            result:{ok:$result_ok,exit_code:$exit_code},
            preflight:{enabled:($preflight_enabled == "1"),ok:(if $preflight_rc == "" then null else $preflight_rc == "0" end),rc:maybe_num($preflight_rc)},
            synapse:{enabled:($synapse_enabled == "1"),ok:(if $synapse_rc == "" then null else $synapse_rc == "0" end),rc:maybe_num($synapse_rc)},
+           cti:{enabled:($cti_rc != ""),ok:(if $cti_rc == "" then null else ($cti_rc == "0") end),rc:maybe_num($cti_rc)},
            triage:{ok:(if $triage_rc == "" then null else $triage_rc == "0" end),rc:maybe_num($triage_rc)},
            resource:{enabled:($resource_enabled == "1"),ok:maybe_bool($resource_ok),rc:maybe_num($resource_rc),warning_count:maybe_num($resource_warnings),band:(if $resource_band == "" then null else $resource_band end),history_file:(if $resource_history_file == "" then null else $resource_history_file end)}
          }') || { printf 'WARNING: failed to build soak summary\n' >&2; return 0; }
@@ -245,6 +251,17 @@ if [[ "$synapse_check" == "1" ]]; then
         synapse_rc=$?
         printf 'WARNING: synapse live-test failed; continuing with GitHub triage\n' >&2
     fi
+fi
+
+# Discovery only narrows the separate operator policy. Never inherit a write mode.
+if [[ -n "$cti_repo" ]]; then
+    cti_rc=75
+    if [[ "$cti_repo" == "$org/"* && "$cti_repo" =~ ^[a-zA-Z0-9-]+/[a-zA-Z0-9._-]+$ ]] &&
+       grep -Fxq -- "$cti_repo" "$targets_file"; then
+        cti_rc=0
+        "$ralph_bin" cti scan --repo "$cti_repo" --once || cti_rc=$?
+    fi
+    printf 'CTI pass rc=%s (read-only)\n' "$cti_rc"
 fi
 
 triage_args=(triage)

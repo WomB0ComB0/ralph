@@ -8,7 +8,15 @@ from xml.etree import ElementTree as ET
 from cti_feeds import CVE, GHSA, HOST
 
 ATTACK = re.compile(r"T[0-9]{4}(?:\.[0-9]{3})?")
-TOKEN = re.compile(r"gh[pousr]_|github_pat_|AKIA[A-Z0-9]{16}|sk-|xox[baprs]-|[A-Za-z0-9_-]{32,}", re.I)
+# A URL/path or email can carry a credential even without userinfo or a query.
+# Threat identifiers only belong in typed fields, never embedded in a display URL.
+TOKEN = re.compile(
+    r"gh[pousr]_|github_pat_|glpat[-_]|(?:akia|asia)[a-z0-9]{16}|AIza[a-z0-9_-]{20}|"
+    r"sk-|(?:sk|pk|rk)_(?:live|test)_|whsec_|npm_|pypi-|hf_|xox[baprs]-|xapp-|"
+    r"eyJ[a-z0-9_-]{5,}\.[a-z0-9_-]+\.|(?:token|secret|password|api[_-]?key|bearer)[/_.-]|"
+    r"[a-z0-9_-]{32,}|cve-[0-9]{4}-|ghsa-[a-z0-9]{4}-|(?:^|[^a-z0-9])t[0-9]{4}\b",
+    re.I | re.ASCII,
+)
 FORMATS = ("json", "stix", "rss", "atom")
 
 

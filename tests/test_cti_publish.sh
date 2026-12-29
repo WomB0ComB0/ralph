@@ -111,6 +111,9 @@ kev = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabil
 first = {"key": "cti:cve:CVE-2025-12345", "score": 95, "citations": [kev, "https://api.osv.dev/v1/querybatch"]}
 second = {"key": "cti:ghsa:GHSA-2345-cfgh-6789", "score": 50,
           "citations": ["https://github.com/advisories/GHSA-2345-cfgh-6789", kev]}
+a, b = "a" * 32, "b" * 32
+first.update(verified=True, packages={a})
+second.update(verified=True, packages={b})
 checks = 0
 def check(ok):
     global checks
@@ -140,7 +143,9 @@ check(not emitted())
 for mode in ("outage", "malformed", "oversize", "truncated", "incomplete", "errors", "moved",
              "ambiguous", "archived", "disabled"):
     refuse(publish, [first], mode)
+missing_verify = {k: v for k, v in first.items() if k != "verified"}
 for variant in (dict(first, key="cti:cve:CVE-2025-12345\n@all"),
+                missing_verify, dict(first, packages=set()), dict(first, packages={"package-name"}),
                 dict(first, verified=False), dict(first, score=True),
                 dict(first, citations=[kev]),
                 dict(first, citations=[kev, "https://nvd.nist.gov/vuln/detail/CVE-2025-98765"]),
@@ -162,13 +167,15 @@ publish(repo, [second])
 check(len(emitted()) == 2 and first["key"] in body() and second["key"] in body())
 publish(repo, [second, first])
 check(len(emitted()) == 2)
-publish(repo, [second], [first["key"]])
+refuse(publish, [second], "", [first["key"]])
+refuse(publish, [second], "", {first["key"]: {b}})
+publish(repo, [second], {first["key"]: {a}})
 check(len(emitted()) == 3 and "+0 new, -1 resolved" in body() and first["key"] not in body())
-publish(repo, [second], [first["key"]])
+publish(repo, [second], {first["key"]: {a}})
 check(len(emitted()) == 3)
-refuse(publish, [second], "", [second["key"]])
-publish(repo, [], [second["key"]])
-publish(repo, [], [second["key"]])
+refuse(publish, [second], "", {second["key"]: {b}})
+publish(repo, [], {second["key"]: {b}})
+publish(repo, [], {second["key"]: {b}})
 check(len(emitted()) == 4 and "+0 new, -1 resolved" in body() and second["key"] not in body())
 enriched = dict(first, verified=True, citations=[
     "https://api.github.com/repos/org/example/dependabot/alerts/23",
@@ -176,11 +183,20 @@ enriched = dict(first, verified=True, citations=[
 publish(repo, [enriched])
 publish(repo, [enriched])
 check(len(emitted()) == 5 and "nvd[.]nist[.]gov" in body() and "https://" not in body())
+publish(repo, [dict(enriched, packages={b})])
+check(len(emitted()) == 6 and a in body() and b in body())
+publish(repo, [enriched])
+check(len(emitted()) == 6 and a in body() and b in body())
+refuse(publish, [], "", {first["key"]: {a}})
+refuse(publish, [], "", {first["key"]: {b}})
+publish(repo, [], {first["key"]: {a, b}})
+check(len(emitted()) == 7 and first["key"] not in body())
+refuse(beads, [missing_verify], "")
 refuse(beads, [first], "malformed")
 refuse(beads, [first], "outage")
 beads(repo, [first])
 beads(repo, [first])
-check(len(emitted()) == 6 and "CVE-2025-12345" in emitted()[-1] and "https://" not in emitted()[-1])
+check(len(emitted()) == 8 and "CVE-2025-12345" in emitted()[-1] and "https://" not in emitted()[-1])
 refuse(beads, [first], "duplicate")
 Path(".ralph/beads/tasks.db").unlink()
 Path(".ralph/beads/tasks.db").symlink_to(Path.cwd() / "writes")

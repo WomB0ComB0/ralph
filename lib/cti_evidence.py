@@ -23,7 +23,7 @@ def defang(text):
     text = re.sub(r"(?<!\[)\.(?!\])", "[.]", text).replace("@", "[@]")
     # Neutralize IPv6 and hash indicators as well as DNS names and IPv4.
     text = re.sub(r"(?<!\w)[a-fA-F0-9:]*:[a-fA-F0-9:]*:[a-fA-F0-9:]+(?!\w)",
-                  lambda m: m[0].replace(":", "[:]"), text)
+                  lambda m: m[0].replace(":", "[:]"), text).replace("::", "[:][:]")
     return re.sub(r"\b[a-fA-F0-9]{64}\b", lambda m: m[0][:32] + "[ ]" + m[0][32:], text)
 
 
@@ -101,6 +101,8 @@ def project(rows, repo, cfg, assets, gaps):
             if "range" in r and not re.fullmatch(r"[0-9.,<>=~^*|! xX-]{0,160}", r["range"]):
                 del r["range"]
         validate_row(r, repo, cfg)
+        if r["source"] == "custom" and next(iter(claim(r).values())) not in cfg["watch"].get(repo, []):
+            continue
         safe[digest(r)] = r
     ids = set(cfg["watch"].get(repo, []))
     ids.update(r["cve"] for r in safe.values() if "cve" in r and "name" in r)

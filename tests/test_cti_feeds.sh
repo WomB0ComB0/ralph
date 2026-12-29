@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch, Mock
 
 sys.path.insert(0, sys.argv[1])
+import cti_custom as custom
 import cti_feeds as feeds
 
 REPO = "org/app"
@@ -51,6 +52,27 @@ class TestFeeds(unittest.TestCase):
         self.assertEqual(ghsa[0]["cvss"], 7.3)
         self.assertEqual(ghsa[0]["range"], "< 1.3.0")
         self.assertNotIn("forbidden", json.dumps(rows))
+
+    def test_custom_credentials_and_embedded_claims_are_rejected(self):
+        for fake in ("glpat-" + "x" * 20, "sk_live_" + "x" * 20, "npm_" + "x" * 20,
+                     "TOKEN-" + "x" * 20, "api_key/" + "x" * 8, "secret/" + "x" * 8,
+                     "Bearer-abcdefgh", "eyJhbGciOiJIUzI1NiJ9.e30.fake", "ASIA" + "X" * 16,
+                     "prefix-" + CVE, "prefix-" + GHSA.lower(), "x/T1059.001"):
+            url = "https://test.example/feed/" + fake
+            with self.assertRaises(ValueError, msg=fake):
+                custom.endpoint(url)
+            with self.assertRaises(ValueError, msg=fake):
+                custom.parse("json", json.dumps([{"indicator": url}]).encode())
+        for value in ("glpat-" + "x" * 20 + "@test.example", "cve-2026-12345.test",
+                      GHSA + "@test.example", "token-abcdefgh.test"):
+            with self.assertRaises(ValueError, msg=value):
+                custom.observable(value)
+        url = "https://test.example/feeds/v2/updates.json"
+        custom.endpoint(url)
+        self.assertEqual(custom.observable(url), "url")
+        self.assertEqual(custom.observable("a" * 64), "sha256")
+        self.assertEqual(custom.claim({"cve": CVE}), {"cve": CVE})
+        self.assertEqual(custom.claim({"ghsa": GHSA}), {"ghsa": GHSA})
 
     def test_outages_and_bad_schemas_are_not_clean_scans(self):
         for data in (b'{"count":1,"vulnerabilities":[]}', b'null', b'???',

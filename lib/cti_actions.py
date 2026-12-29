@@ -12,20 +12,28 @@ from cti_evidence import digest, defang
 LIB = Path(__file__).resolve().parent
 
 
+def _package(repo, asset):
+    # Version-independent so a fixed pin can prove the same package is safe.
+    return digest([repo.lower(), asset["ecosystem"], asset["name"]])[:32]
+
+
 def resolved(doc, key):
-    """Require human intent and current positive counterevidence for every pin."""
+    """Return only package fingerprints proven unaffected by this fresh scan."""
     if doc["incomplete"] or any(f["key"] == key for f in doc["findings"]):
-        return False
-    found = False
+        return set()
+    if not any(r["source"] in ("kev", "nvd") and "cti:cve:" + r["cve"] == key
+               for r in doc["evidence"]):
+        return set()
+    safe = set()
     for row in doc["evidence"]:
         if row["source"] not in ("ghsa", "dependabot") or "cti:cve:" + row.get("cve", "") != key:
             continue
         assets = [a for a in doc["assets"] if a["ecosystem"] == row["ecosystem"]
                   and a["name"] == row["name"]]
         if not assets or not all(affected(a["version"], row.get("range")) is False for a in assets):
-            return False
-        found = True
-    return found
+            return set()
+        safe.add(_package(doc["repo"], row))
+    return safe
 
 
 def _synapse_enabled():
@@ -71,17 +79,24 @@ def memory(repo, findings, learn, sync):
 
 def apply(args, doc):
     repo = doc["repo"]
-    # Findings are already ordered by score. Keep the best verified evidence per key.
+    # Keep the best evidence per key, but retain every verified package binding.
     best = {}
     for f in doc["findings"]:
         if f["verified"] is True:
-            best.setdefault(f["key"], f)
+            index = f["asset"]
+            if type(index) is not int or not 0 <= index < len(doc["assets"]):
+                return 75
+            item = best.setdefault(f["key"], dict(f, packages=set()))
+            item["packages"].add(_package(repo, doc["assets"][index]))
     findings = list(best.values())
-    if len(findings) > 20 or any(not resolved(doc, key) for key in args.resolve):
+    if len(findings) > 20 or len(args.resolve) > 20:
+        return 75
+    proofs = {key: resolved(doc, key) for key in args.resolve}
+    if not all(proofs.values()):
         return 75
     try:
         if args.publish:
-            cti_publish.publish(repo, findings, args.resolve)
+            cti_publish.publish(repo, findings, proofs)
         if args.beads:
             cti_publish.beads(repo, findings)
         if args.learn or args.sync:

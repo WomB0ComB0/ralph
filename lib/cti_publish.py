@@ -182,6 +182,12 @@ def _line(repo, key, score, citations):
     return f"- `{key}` · score {score} · `" + "` `".join(refs) + "`"
 
 
+def _packages(values):
+    _require(isinstance(values, (set, frozenset)) and 1 <= len(values) <= 1024)
+    _require(all(re.fullmatch("[a-f0-9]{32}", v) for v in values))
+    return frozenset(values)
+
+
 def _rows(repo, findings):
     _require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_\.-]{1,100}", repo))
     _require(repo.split("/")[1] not in (".", ".."))
@@ -189,15 +195,20 @@ def _rows(repo, findings):
     # the highest evidenced priority, without disclosing any inventory names.
     rows = {}
     for item in findings:
-        _require(item.get("verified", True) is True)
+        _require(item.get("verified") is True)
         key, score = item["key"], item["score"]
         line = _line(repo, key, score, item["citations"])
-        rows[key] = max(rows.get(key, (-1, "")), (score, line))
-    return {k: row for k, (_, row) in rows.items()}
+        best, packages = rows.get(key, ((-1, ""), frozenset()))
+        rows[key] = max(best, (score, line)), packages | _packages(item["packages"])
+    return {k: (row, packages) for k, ((_, row), packages) in rows.items()}
 
 
 def _digest(repo):
     return hashlib.sha256(repo.lower().encode("ascii")).hexdigest()[:24]
+
+
+def _render(line, packages):
+    return line + " <!-- packages:" + ",".join(sorted(_packages(packages))) + " -->"
 
 
 def _parse(repo, marker, body):
@@ -207,32 +218,45 @@ def _parse(repo, marker, body):
     _require(re.fullmatch(r"\+[0-9]+ new, -[0-9]+ resolved", delta))
     old = {}
     for line in lines:
-        match = re.fullmatch(r"- `([^`]+)` · score ([0-9]+) · `(.+)`", line)
+        match = re.fullmatch(r"- `([^`]+)` · score ([0-9]+) · `(.+)` <!-- packages:([a-f0-9,]+) -->", line)
         _require(match)
-        key, score, refs = match.groups()
+        key, score, refs, hashes = match.groups()
         urls = refs.replace("hxxps://", "https://").replace("[.]", ".").split("` `")
-        _require(key not in old and line == _line(repo, key, int(score), urls))
-        old[key] = line
+        row = _line(repo, key, int(score), urls), _packages(set(hashes.split(",")))
+        _require(key not in old and line == _render(*row))
+        old[key] = row
     return old
 
 
-def publish(repo, findings, resolved=()):
+def publish(repo, findings, resolved=None):
     """One issue, one mutation at most. Absence from a feed is never proof of a fix."""
     with _boundary() as deadline:
         fresh = _rows(repo, findings)
-        cleared = set(resolved)
-        _require(all(map(_valid_key, cleared)) and not cleared.intersection(fresh))
+        if resolved is None:
+            resolved = {}
+        _require(isinstance(resolved, dict))
+        cleared = {key: _packages(proof) for key, proof in resolved.items()}
+        _require(all(map(_valid_key, cleared)) and not cleared.keys() & fresh.keys())
         if not fresh and not cleared:
             return
         marker = f"<!-- ralph-cti:digest:{_digest(repo)} -->"
         repository_id, issue = _lookup(repo, deadline)
         old = _parse(repo, marker, issue["body"]) if issue else {}
-        current = {k: v for k, v in old.items() if k not in cleared}
-        current.update(fresh)
+        current = old.copy()
+        for key, proof in cleared.items():
+            if key in old:
+                _require(old[key][1] <= proof)
+                del current[key]
+        for key, (line, packages) in fresh.items():
+            # A later scan may cover only one of several affected packages.
+            # Never forget an earlier binding until a complete resolution.
+            previous = old[key][1] if key in old else frozenset()
+            current[key] = line, previous | packages
         if current == old:
             return
         delta = f"+{len(current.keys() - old.keys())} new, -{len(old.keys() - current.keys())} resolved"
-        body = "\n".join([marker, delta, _GUIDANCE, "", *sorted(current.values())])
+        lines = [_render(*current[key]) for key in sorted(current)]
+        body = "\n".join([marker, delta, _GUIDANCE, "", *lines])
         _require(len(body.encode()) <= 60000)
         if issue:
             result = _graphql(deadline, _UPDATE, input={"id": issue["id"], "body": body})
@@ -266,6 +290,6 @@ def beads(repo, findings):
                 pending.append((key, ref))
         for key, ref in pending:
             title = "Human review | " + defang(repo) + " | " + key
-            task = _command(deadline, bd + ["create", title, "-d", _GUIDANCE + "\n" + rows[key],
+            task = _command(deadline, bd + ["create", title, "-d", _GUIDANCE + "\n" + rows[key][0],
                                            "--status", "deferred", "--external-ref", ref, "--json"])
             _require(task["external_ref"] == ref and task["id"] and task["status"] == "deferred")

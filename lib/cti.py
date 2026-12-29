@@ -69,6 +69,9 @@ def save(path, data):
 
 def policy(path, repo):
     path = Path(path).absolute()
+    cwd = Path.cwd()
+    require(not any(cwd.is_relative_to(d) for d in (LIB, LIB.parent / "scripts")))
+    require(not path.is_relative_to(cwd / ".ralph"))
     require(path.resolve(strict=True) == path)
     cfg = read_json(path, 65536)
     require(isinstance(cfg, dict) and set(cfg) <= {"targets", "feeds", "allowed_urls", "custom", "watch"})
@@ -158,7 +161,7 @@ class Parser(argparse.ArgumentParser):
 
 def main(argv):
     parser = Parser(prog="ralph cti", allow_abbrev=False)
-    parser.add_argument("command", choices=["scan", "report"])
+    parser.add_argument("command", choices=["scan", "report", "detect"])
     parser.add_argument("--config", default=os.environ.get("RALPH_CTI_CONFIG",
                                                          Path.home() / ".config/ralph/cti.json"))
     parser.add_argument("--repo", required=True)
@@ -167,7 +170,11 @@ def main(argv):
     for name in ("learn", "sync", "publish", "beads", "apply"):
         parser.add_argument("--" + name, action="store_true")
     parser.add_argument("--resolve", action="append", default=[], metavar="CTI_KEY")
+    parser.add_argument("--analyze", action="store_true", help="two local review passes, requires --sandbox")
+    parser.add_argument("--sandbox", action="store_true", help="require an offline digest-pinned Docker image")
     args = parser.parse_args(argv)
+    if args.analyze and (not args.sandbox or args.apply or args.command != "scan"):
+        parser.error("analysis requires isolated, local-only scan")
     effects = args.publish or args.beads or args.learn or args.sync
     if args.apply != effects or (args.resolve and not args.publish) or (effects and args.command != "scan"):
         parser.error("effects require named intent and apply")
@@ -193,6 +200,19 @@ def main(argv):
             print(rendered, end="")
         else:
             print(f'cti: {len(doc["findings"])} findings, {len(doc["incomplete"])} gaps. See {root}/brief.md')
+        if args.command == "detect":
+            import cti_detect
+            save(root / "detections.json", cti_detect.draft(doc))
+            print(f"cti: draft for human review in {root}/detections.json")
+        if args.analyze:
+            import cti_review
+            try:
+                review = cti_review.analyze(doc)
+            except Exception:
+                print("cti: isolated review failed or output rejected", file=sys.stderr)
+                return 75
+            save(root / "review.json", review)
+            print(f"cti: review suggestions in {root}/review.json")
         if effects:
             import cti_actions
             if args.learn or args.sync:

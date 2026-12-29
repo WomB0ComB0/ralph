@@ -70,6 +70,41 @@ with patch.object(cti_publish,'publish') as publish, patch.object(cti_publish,'b
     del os.environ['SYNAPSE_TENANT']
     before=Path('requests').read_bytes()
     assert run(rows,'--sync','--apply')==0 and Path('requests').read_bytes()==before
+
+# The same CVE can affect several unrelated packages. Verify across actual scans
+# and a simulated server-side digest without carrying state in the test client.
+issue = {}
+def mutate(deadline, query, *, input):
+    op = 'updateIssue' if issue else 'createIssue'
+    issue.update(id='I_1', body=input['body'])
+    return {op: {'issue': {'id': issue['id']}}}
+def pins(left, right):
+    Path('src/package.json').write_text(json.dumps(
+        {'dependencies': {'private-left': left, 'private-right': right}}))
+left = dict(rows[1], name='private-left')
+right = dict(rows[1], name='private-right')
+review = ('--publish', '--apply')
+clear = (*review, '--resolve', 'cti:cve:CVE-2026-1000')
+with patch.object(cti_publish, '_lookup', side_effect=lambda *_: ('R_1', issue or None)), \
+     patch.object(cti_publish, '_graphql', side_effect=mutate) as writes:
+    pins('1.0.0', '2.0.0')
+    assert run([rows[0], left], *review) == 0 and writes.call_count == 1
+    assert 'private-left' not in issue['body'] and '1.0.0' not in issue['body']
+    # The left-hand advisory expired, but its pin is still affected.
+    assert run([rows[0], right], *clear) == 75 and writes.call_count == 1
+    pins('1.0.0', '1.0.0')
+    assert run([rows[0], right], *review) == 0 and writes.call_count == 2
+    pins('2.0.0', '2.0.0')
+    for incomplete in ([rows[0], left], [rows[0], right], [left, right]):
+        assert run(incomplete, *clear) == 75 and writes.call_count == 2
+    assert run([rows[0], left, right], *clear) == 0 and writes.call_count == 3
+    assert 'CVE-2026-1000' not in issue['body']
+    # Same-tick observations must be unioned before per-CVE deduplication.
+    pins('1.0.0', '1.0.0')
+    assert run([rows[0], left, right], *review) == 0 and writes.call_count == 4
+    pins('2.0.0', '2.0.0')
+    for partial in (left, right):
+        assert run([rows[0], partial], *clear) == 75 and writes.call_count == 4
 PY
 key=$(basename "$(find .ralph/artifacts/signals -name 'cti--*.json' | head -1)" .json)
 "$R/ralph.sh" signal resolve "$key" "Reviewed updated lockfile and repeated the dependency check."
@@ -82,4 +117,4 @@ source "$R/lib/skills.sh"
 RALPH_SKILL_PROBATION_SECONDS=0 verify_skills
 jq -e '.verified==true' "$candidate" >/dev/null
 ! grep -rF 'private-token' .ralph
-printf 'TOTAL: 15 passed, 0 failed\n'
+printf 'TOTAL: 27 passed, 0 failed\n'
