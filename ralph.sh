@@ -13,6 +13,12 @@ while [ -h "$SOURCE" ]; do
 done
 SCRIPT_DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
 
+# Operator-owned experiment state must be accessed before project configuration.
+if [[ "${1:-}" == harness ]]; then
+    shift
+    exec python3 -ISB "$SCRIPT_DIR/lib/harness.py" "$@"
+fi
+
 # A passive inventory never executes project configuration or starts the agent loop.
 if [[ "${1:-}" == "cti" ]]; then
     shift
@@ -44,6 +50,7 @@ source "$SCRIPT_DIR/lib/run_manifest.sh"
 # shellcheck source=lib/engine.sh
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/engine.sh"
+source "$SCRIPT_DIR/lib/harness.sh"
 # shellcheck source=lib/tools.sh
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/tools.sh"

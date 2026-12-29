@@ -1497,6 +1497,7 @@ _write_iteration_provider_summary_json() {
              mentions_completion: ($text | test("<promise>COMPLETE</promise>"))
            }' 2>/dev/null || printf '{}')
     [[ "${_RALPH_REMOTE_PROGRESS:-0}" == "1" ]] && remote_json=true
+    [[ "$latency" == .* ]] && latency="0$latency"
     [[ "$latency" =~ ^[0-9]+(\.[0-9]+)?$ ]] || latency=0
     [[ "$tokens" =~ ^[0-9]+$ ]] || tokens=0
     jq -n \
@@ -1521,9 +1522,11 @@ _write_iteration_provider_summary_json() {
         --rawfile output_tail "$output_tail" \
         --rawfile log_tail "$log_tail" \
         --argjson signals "$signals_json" \
+        --argjson harness "${_harness_trace:-null}" \
         '{
            schema_version: 1,
            kind: "iteration_provider_summary",
+           harness: $harness,
            generated_at: $generated_at,
            run_id: $run_id,
            iteration: $iteration,
@@ -1957,6 +1960,12 @@ execute_iteration() {
         record_signal loop_detected "repeating the same actions across iterations" "repeating-same-actions" "change approach; the last action produced no new state" "loop_detection" >/dev/null 2>&1 || true
     fi
 
+    # Add bounded, reviewed guidance before estimating or dispatching the prompt.
+    local _harness_trace='{"mode":"fast","trigger":"ordinary","receipt":null,"components":[],"chars":0}'
+    if declare -F _harness_attach >/dev/null; then
+        _harness_attach || true
+    fi
+
     # Generate complete system prompt
     structured_prompt=$(generate_system_prompt \
         "$prompt_content" \
@@ -1968,11 +1977,13 @@ execute_iteration() {
         "$recent_changes" \
         "$resource_context" \
         "$user_provided_context" \
+        "$quality_context" \
         "$project_instructions")
 
     # Estimate token count
     local est_tokens
     est_tokens=$(estimate_tokens "$structured_prompt")
+    _RALPH_LAST_INPUT_TOKENS=$est_tokens
     log_debug "Estimated prompt tokens: $est_tokens"
 
     # Execute AI tool
@@ -2086,6 +2097,7 @@ execute_iteration() {
     local timestamp metrics_payload provider_outcome provider_reason
     timestamp=$(date +%Y-%m-%dT%H:%M:%S)
     # Normalize numerics (bc can emit ".5" without a leading zero -> invalid JSON).
+    [[ "$iteration_latency" == .* ]] && iteration_latency="0$iteration_latency"
     [[ "$iteration_latency" =~ ^[0-9]+(\.[0-9]+)?$ ]] || iteration_latency=0
     [[ "$est_tokens" =~ ^[0-9]+$ ]] || est_tokens=0
     # Aggregate token accounting for the run-wide FinOps ceiling (checked in main()).
@@ -2125,7 +2137,8 @@ execute_iteration() {
             --argjson changed "$changed_json" \
             --argjson verify_ok "$verify_json" \
             --arg project_hash "$project_hash_after" \
-            '{timestamp:$timestamp, run_id:$run_id, iteration:$iteration, tool:$tool, model:$model, latency:$latency, tokens:$tokens, tokens_total:$tokens_total, lazy_streak:$lazy_streak, changed:$changed, verify_ok:$verify_ok, project_hash:$project_hash}' 2>/dev/null)
+            --argjson harness "$_harness_trace" \
+            '{timestamp:$timestamp, run_id:$run_id, iteration:$iteration, tool:$tool, model:$model, latency:$latency, tokens:$tokens, tokens_total:$tokens_total, lazy_streak:$lazy_streak, changed:$changed, verify_ok:$verify_ok, project_hash:$project_hash, harness:$harness}' 2>/dev/null)
     fi
     if [[ -n "$metrics_payload" ]]; then
         log_metrics "$metrics_payload"
