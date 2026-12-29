@@ -193,6 +193,11 @@ recall_skills() {
     local gdir="${RALPH_GLOBAL_SKILL_DIR:-${HOME:-}/.config/ralph/skills}"
     [[ -d "$sdir" ]] || return 0
 
+    if declare -F _signal_batch_available >/dev/null && _signal_batch_available; then
+        _signal_recall_batch 0 "$limit" </dev/null || true
+        return 0
+    fi
+
     local tmpf sf sstatus theme skillfile pst gst src suffix sev freq rank
     tmpf=$(mktemp) || return 0
     for sf in "$sdir"/*.json; do

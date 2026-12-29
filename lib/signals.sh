@@ -8,7 +8,25 @@
 # digest into the prompt, and narrated append-only into $LOG_MD. Sits between the
 # 2-minute bus.db swarm window and the HOME-global genetic memory. Dedup is a side
 # effect of filename existence (theme_key = filename). All mutations are atomic
-# (jq -> tmp -> mv); every function degrades to a no-op if jq is unavailable.
+# (write a temporary file, then rename). No signals are processed without jq.
+#
+# Resolve the helper beside this module before the caller changes directory.
+# Standalone copies of the shell modules keep their original jq implementation.
+_RALPH_SIGNAL_BATCH="${BASH_SOURCE[0]%/*}/signal_batch.py"
+[[ "$_RALPH_SIGNAL_BATCH" == /* ]] || _RALPH_SIGNAL_BATCH="$PWD/$_RALPH_SIGNAL_BATCH"
+
+_signal_batch_available() {
+    [[ -f "$_RALPH_SIGNAL_BATCH" ]] && command -v python3 >/dev/null 2>&1
+}
+
+_signal_batch() {
+    python3 -ISB "$_RALPH_SIGNAL_BATCH" "${SIGNAL_DIR:-.ralph/artifacts/signals}" "$@"
+}
+
+_signal_recall_batch() {
+    _signal_batch recall "$1" "$2" "${SKILL_DIR:-.ralph/artifacts/skills}" \
+        "${RALPH_GLOBAL_SKILL_DIR:-${HOME:-}/.config/ralph/skills}"
+}
 #######################################
 
 # UTC, sortable timestamp; honors $RALPH_NOW for deterministic tests.
@@ -257,31 +275,38 @@ signal_get() {
 }
 
 #######################################
-# Resolve all OPEN signals of a given type-family (auto-resolve on a clean streak).
-# Arguments: $1 type
+# Resolve OPEN signals of any listed type after a clean streak or real progress.
+# Arguments: one or more type names
 #######################################
 _signal_auto_resolve_family() {
     command_exists jq || return 0
-    local type="$1"
     local dir="${SIGNAL_DIR:-.ralph/artifacts/signals}"
-    [[ -d "$dir" ]] || return 0
-    local f t status k
+    [[ -d "$dir" && $# -gt 0 ]] || return 0
+    local note="auto-resolved: clean for ${RALPH_SIGNAL_CLEAN_STREAK:-2} iterations"
+    if _signal_batch_available; then
+        _signal_batch resolve "$(_signal_now)" "$note" "$@"
+        return $?
+    fi
+    local f t status k type
     for f in "$dir"/*.json; do
         [[ -f "$f" ]] || continue
         t=$(jq -r '.type // ""' "$f" 2>/dev/null)
         status=$(jq -r '.status // ""' "$f" 2>/dev/null)
-        if [[ "$t" == "$type" && "$status" == "open" ]]; then
+        [[ "$status" == open ]] || continue
+        for type in "$@"; do
+            [[ "$t" == "$type" ]] || continue
             k=$(basename "$f" .json)
-            signal_resolve "$k" "auto-resolved: clean for ${RALPH_SIGNAL_CLEAN_STREAK:-2} iterations"
-        fi
+            signal_resolve "$k" "$note"
+            break
+        done
     done
 }
 
 #######################################
 # Curator pass: link signals that CO-OCCUR (share >=1 run id) via a bounded,
 # bidirectional `.related` list, so recall can surface clusters of problems that tend
-# to appear together. The graph is derived from each signal's runs[] in a single jq
-# pass (no hot-path cost in record_signal). Read-only except for the .related field;
+# to appear together. Index each run once and skip writes for unchanged links.
+# No hot-path cost in record_signal. Read-only except for the .related field;
 # best-effort (never aborts the caller). Honors RALPH_SIGNAL_RELATED_MAX (default 8).
 #######################################
 link_related_signals() {
@@ -289,6 +314,11 @@ link_related_signals() {
     local dir="${SIGNAL_DIR:-.ralph/artifacts/signals}"
     [[ -d "$dir" ]] || return 0
     local max="${RALPH_SIGNAL_RELATED_MAX:-8}"; [[ "$max" =~ ^[0-9]+$ ]] || max=8
+
+    if _signal_batch_available; then
+        _signal_batch link "$max" || true
+        return 0
+    fi
 
     # related(X) = other signals whose runs[] intersect X's runs[]  ( A ∩ B == A - (A - B) ).
     # FAST PATH: one slurp over all files (cheapest — a single jq). If any file is corrupt
@@ -346,6 +376,11 @@ recall_signals() {
     local dir="${SIGNAL_DIR:-.ralph/artifacts/signals}"
     [[ -d "$dir" ]] || return 0
 
+    if _signal_batch_available; then
+        _signal_recall_batch "$limit" 0 </dev/null || true
+        return 0
+    fi
+
     local tmpf f lines
     tmpf=$(mktemp) || return 0
     for f in "$dir"/*.json; do
@@ -363,6 +398,24 @@ recall_signals() {
     rm -f "$tmpf"
     [[ -z "$lines" ]] && return 0
     printf '\n<signals>\nRecurring patterns this loop keeps hitting (act on these or resolve them):\n%s\n</signals>\n' "$lines"
+}
+
+#######################################
+# One read of each signal for the full iteration context. Keep log text out
+# of argv. In standalone shells the individual recall functions still work.
+#######################################
+recall_knowledge() {
+    local dir="${SIGNAL_DIR:-.ralph/artifacts/signals}"
+    if [[ ! -d "$dir" ]] || ! command_exists jq; then
+        recall_log
+        return 0
+    fi
+    if _signal_batch_available && declare -F recall_skills >/dev/null; then
+        recall_log | _signal_recall_batch "${RALPH_SIGNAL_RECALL:-5}" "${RALPH_SKILL_RECALL:-5}" || true
+        return 0
+    fi
+    printf '%s%s' "$(recall_signals)" "$(recall_log)"
+    if declare -F recall_skills >/dev/null; then printf '%s' "$(recall_skills)"; fi
 }
 
 #######################################
