@@ -373,24 +373,26 @@ It can also prepare opt-in fixes:
 ./ralph.sh triage --tidy --apply          # remove legacy full-body history comments from triage issues
 ```
 
-**Workflow autofix (opt-in, off by default).** Autofix is *source-only*: everything under
-`.github/` is discarded before a PR is opened. That is the right default, but it makes one class
-of failure unfixable — when an action changes its own CLI (a removed or renamed flag), the
-workflow file is the *only* place a fix can live, so the agent finds the correct fix and Ralph
-throws it away. `--allow-workflow-fix` (or `RALPH_TRIAGE_ALLOW_WORKFLOW=1`) lets edits under
-`.github/workflows/` survive the filter and reach a PR:
+**Scan completeness.** A report can include partial data. Each alert feed displays at most 30
+items. Ralph requests one extra row to detect truncation. It also marks CI coverage incomplete
+when the history window fills, current failures exceed the display limit or a needed branch
+listing is unavailable or reaches 100 entries. In that case unresolved branch names remain
+candidates. Only complete feeds can resolve old signals. If any feed is incomplete, including
+after an API or permission error, `--suggest --apply` leaves that repository’s digest untouched.
+
+**Workflow autofix (opt-in, off by default).** By default, changes under `.github/` are excluded.
+Use `--allow-workflow-fix` or `RALPH_TRIAGE_ALLOW_WORKFLOW=1` to allow workflow fixes.
 
 ```bash
 ./ralph.sh triage --fix-ci --allow-workflow-fix --apply
 ```
 
-With `--fix-security`, the mode also changes what the agent is told about a *workflow-backed*
-code-scanning alert (zizmor, actionlint and CodeQL Actions rules): fix it with a minimal edit to
-that one workflow file — route a `${{ }}` value through `env:`, pin the *same* action to a SHA it
-resolved with `git ls-remote` (never an invented one), add `persist-credentials: false`, or narrow
-`permissions:` — and never widen permissions, add secrets, change triggers or `if:` actor
-conditions, or swap one action for another. Without the mode, such an alert ends as a no-change
-diagnostic, because the only file that can fix it is one the agent is told to leave alone.
+With `--fix-security`, Ralph uses the alert location to select the workflow. The scanner’s
+own workflow in `analysis_key` cannot redirect a source fix. Zizmor and actionlint may report
+a workflow basename. In source-only mode Ralph records a policy skip before cloning or calling
+the model. In workflow mode the staged change must modify just the identified workflow.
+Source findings cannot include workflow edits in either mode. Ralph asks the model to preserve
+permissions, triggers, actor checks and credentials. Review the actual diff before merging.
 
 The safety model is unchanged — allowlist-scoped, never pushed to a default branch, opened as a
 PR for a human to merge. On top of that, the mode is deliberately narrow:
@@ -681,13 +683,14 @@ Common environment variables:
 | `RALPH_JULES_POLL_INTERVAL` / `RALPH_JULES_TIMEOUT` | Poll cadence and max wait for a Jules session, defaults `15` seconds and `7200` seconds. |
 | `RALPH_JULES_REQUIRE_PLAN_APPROVAL` | Set to `1` when Jules plans should wait for explicit approval. |
 | `RALPH_TARGETS` | Comma-separated GitHub triage allowlist. |
-| `RALPH_TRIAGE_CONCURRENCY` | Repos triaged in parallel per run (default `1` = sequential). Higher values fan out across the allowlist and flush each repo's output in order; for `--apply`/autofix modes this means concurrent clones + agent runs, so raise it knowingly. |
+| `RALPH_TRIAGE_CONCURRENCY` | Concurrent repositories for triage actions (default `1`). Output stays in target order. A completed worker releases its slot. The read-only report runs sequentially. |
+| `RALPH_AUTOFIX_BREAKER_THRESHOLD` | Consecutive provider failures that stop new work (default `3`). In parallel mode this follows completion order. Already admitted workers finish. |
 | `RALPH_TRIAGE_WORKDIR` | Parent directory for autofix clone workspaces. Defaults to `$XDG_CACHE_HOME/ralph/work` (else `~/.cache/ralph/work`) — a **disk-backed** location, since clone + agent builds (`npm install`, `tsc`, `cargo`) are disk-heavy and a full RAM-backed `/tmp` (tmpfs) makes checkouts fail with ENOSPC. Falls back to the system temp dir if the base can't be created. |
 | `RALPH_TRIAGE_WORKDIR_TTL_HOURS` | Age past which an orphaned autofix clone workspace is reclaimed, default `6`. Triage sweeps `RALPH_TRIAGE_WORKDIR` at startup because the per-run cleanup trap cannot fire when a patrol is SIGKILLed (reboot, OOM), leaving tens of MB per clone behind. Only `tmp.*` directories directly under the base are removed, and only past the TTL, so a concurrent triage is never disturbed. |
 | `RALPH_TRIAGE_ALLOW_WORKFLOW` | Set to `1`/`true`/`yes`/`on` (or pass `--allow-workflow-fix`) to let autofix edit `.github/workflows/`. **Default off** — autofix is otherwise source-only. See [workflow autofix](#cross-repo-github-triage). Ralph's own `.github/` is stripped regardless. |
-| `RALPH_TRIAGE_CI_WINDOW` | Recent workflow runs read per repo (default `100`) when deciding which CI failures are still current. A failure is reported, and targeted by `--fix-ci`, only if it is the newest success-or-failure run of its workflow on its branch and that branch still exists; a failure a later green run fixed, or one on a deleted branch, is dropped. If the branch list can't be read, nothing is dropped for that reason. `RALPH_TRIAGE_CI_LIMIT` (default `5`) still caps CI findings per repo. |
+| `RALPH_TRIAGE_CI_WINDOW` | Recent runs per repository (default `100`). The latest completed success or failure per workflow ID and branch decides which failures are current. `RALPH_TRIAGE_CI_LIMIT` defaults to `5` displayed failures. Raise the window to check more history. |
 | `RALPH_TRIAGE_EXPECT_DISABLED_ISSUES_REPOS` | Optional comma/space/newline-separated `owner/repo` list whose disabled GitHub Issues setting is expected, such as public forks; `--suggest --apply` logs an info skip instead of a warning for those repos. |
-| `RALPH_ORG_CODE_WRITE_TARGETS` | Comma, space, or newline-separated `owner/repo` list required by `scripts/org-patrol` code-changing apply modes (`fix-ci-apply`, `fix-security-apply`); the list is intersected with discovered public org targets before PR-writing triage runs. |
+| `RALPH_ORG_CODE_WRITE_TARGETS` | Patrol intersects this list with discovered targets for both code-changing apply and PR verification. That scope overrides inherited `RALPH_TARGETS`. An empty intersection skips both actions and memory sync. |
 | `RALPH_ORG_LOG_RETENTION` | Number of `scripts/org-patrol` logs to keep per org, default `48`; set `0` to keep all logs. |
 | `RALPH_ORG_RESOURCE_HISTORY` | Set to `0` to stop scheduled org patrols from recording compact resource-history snapshots. |
 | `RALPH_ORG_SOAK_SUMMARY` / `RALPH_ORG_SOAK_SUMMARY_FILE` / `RALPH_ORG_SOAK_SUMMARY_RETENTION` | Enable, relocate, and retain durable org-patrol soak summaries; defaults are `1`, `~/.local/state/ralph/<org>/soak-summary.jsonl`, and `500` rows. |

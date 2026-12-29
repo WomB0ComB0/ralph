@@ -203,6 +203,12 @@ incomplete_out=$(handle_triage_command 2>&1); incomplete_rc=$?
 eq "incomplete triage command still exits 0" 0 "$incomplete_rc"
 eq "incomplete scan does not resolve absent signal" open "$(jq -r .status "$SIGNAL_DIR/$old_key.json")"
 printf '%s' "$incomplete_out" | grep -q 'Skipping triage signal reconciliation' && ok "incomplete scan skips reconciliation" || bad "missing incomplete reconciliation warning: $incomplete_out"
+printf '%s' "$incomplete_out" | grep -q 'Triage clean' && bad "incomplete scan declared clean" || ok "incomplete output avoids clean claim"
+triage_scan_repo() { _TRIAGE_COMPLETE_FEEDS=(dependabot); return 75; }
+dep_key=$(record_signal "$(_triage_signal_type dependabot o/r)" "dependabot finding in o/r" "old dependency" "review" "triage" medium)
+handle_triage_command >/dev/null 2>&1
+eq "complete sibling still reconciles" resolved "$(jq -r .status "$SIGNAL_DIR/$dep_key.json")"
+eq "missing CI coverage preserves old key" open "$(jq -r .status "$SIGNAL_DIR/$old_key.json")"
 unset RALPH_TARGETS SIGNAL_DIR SIGNAL_ARCHIVE_DIR
 unset -f gh triage_scan_repo
 
@@ -1108,7 +1114,7 @@ unset -f _qg_repo
 echo "== quality gate wired into _triage_apply_fix =="
 GATE_LOG=$(mktemp); export SIGNAL_DIR=$(mktemp -d)
 _tt_gate() {
-    gh() { case "$1 $2" in "repo clone") ( cd "$4" 2>/dev/null && git init -q && git config user.email t@t && git config user.name t && git commit -q --allow-empty -m base ) >/dev/null 2>&1 ;; "pr create") echo "PR-CREATED" >>"$GATE_LOG" ;; esac; return 0; }
+    gh() { case "$1 $2" in "repo clone") ( cd "$4" 2>/dev/null && git init -q && git config user.email t@t && git config user.name t && git commit -q --allow-empty -m base ) >/dev/null 2>&1 ;; "pr list") echo "[]" ;; "pr create") echo "PR-CREATED" >>"$GATE_LOG" ;; esac; return 0; }
     run_ai_tool() { mkdir -p "$PROJECT_DIR/bin/Release" && printf 'junk\n' > "$PROJECT_DIR/bin/Release/x.dll"; return 0; }
     _triage_safe_push_branch() { echo "PUSHED" >>"$GATE_LOG"; return 0; }
     _triage_default_branch() { echo main; }
@@ -1219,7 +1225,11 @@ printf '#!/bin/bash\n' > "$SELF/ralph.sh"; printf 'execute_iteration() { :; }\n'
 printf 'name: ok\n' > "$SELF/.github/workflows/ci.yml"
 git -C "$SELF" init -q 2>/dev/null; git -C "$SELF" config user.email t@t; git -C "$SELF" config user.name t
 git -C "$SELF" add -A >/dev/null 2>&1; git -C "$SELF" commit -qm base >/dev/null 2>&1
+rm "$SELF/ralph.sh"
+printf '# changed signature\n' > "$SELF/lib/engine.sh"
+printf 'other-org/live\n' > "$SELF/ralph.targets"
 printf 'name: pwned\n' > "$SELF/.github/workflows/ci.yml"
+git -C "$SELF" add -A
 printf 'name: backdoor\n' > "$SELF/.github/workflows/evil.yml"
 RALPH_TRIAGE_ALLOW_WORKFLOW=1 _triage_strip_self_control_surface "$SELF" "o/ralph" >/dev/null 2>&1
 eq "self-repo: workflow edits discarded even in workflow mode" "" \

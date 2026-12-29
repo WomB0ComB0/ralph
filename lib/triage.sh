@@ -78,8 +78,11 @@ _triage_sanitize_untrusted() {
 # ralph.sh + execute_iteration signature, so a target's unrelated lib/ is untouched).
 _triage_strip_self_control_surface() {
     local work="${1:-}" repo="${2:-}" p
-    [[ -n "$work" && -f "$work/ralph.sh" && -f "$work/lib/engine.sh" ]] || return 0
-    grep -q 'execute_iteration' "$work/lib/engine.sh" 2>/dev/null || return 0
+    # Identify the harness from its original tree. The provider might have
+    # deleted or staged changes to either of the signature files.
+    [[ -n "$work" ]] || return 0
+    git -C "$work" cat-file -e HEAD:ralph.sh 2>/dev/null || return 0
+    git -C "$work" grep -q -F execute_iteration HEAD -- lib/engine.sh 2>/dev/null || return 0
     # Revert per-path: `git checkout -- a b c` is all-or-nothing (one pathspec that
     # doesn't exist in an older self-commit would abort reverting the others), so
     # check out each path independently. `git clean` is per-path safe (exits 0
@@ -92,9 +95,9 @@ _triage_strip_self_control_surface() {
       # native/ holds C source that `scripts/build-agent-client` compiles into a binary the
       # operator runs, so an agent edit there is as much a control-surface change as one in lib/.
       for p in ralph.sh lib native scripts tests install.sh benchmark.sh benchmark_analyzer.py .ralphrc ralph.json ralph.targets .github; do
-          git checkout -- "$p" 2>/dev/null || true
+          git checkout HEAD -- "$p" 2>/dev/null || true
       done
-      git clean -fd -- lib native scripts tests install.sh benchmark.sh benchmark_analyzer.py .github 2>/dev/null || true
+      git clean -fd -- lib native scripts tests install.sh benchmark.sh benchmark_analyzer.py .ralphrc ralph.json ralph.targets .github 2>/dev/null || true
     ) || true
     log_warning "[$repo] target looks like the Ralph harness — discarded changes to its own control surface (lib/, native/, ralph.sh, scripts/, tests/, install.sh, benchmark*, .github/, config/allowlist)."
 }
@@ -392,7 +395,7 @@ _triage_redact_provider_transcript() {
 
 _triage_autofix_operator_action() {
     local outcome="$1" reason="$2" filter_context="${3:-}"
-    if [[ "$filter_context" == workflow:* ]]; then
+    if [[ "$filter_context" == workflow:* ]] && ! _triage_workflow_fix_enabled; then
         printf 'inspect_source_only_policy'
     elif [[ "$outcome" == "executor_failure" ]]; then
         printf 'fix_executor_environment_then_retry'
@@ -490,6 +493,10 @@ _triage_autofix_nochange_reason() {
         return 0
     fi
     if [[ "$filter_context" == workflow:* ]]; then
+        if _triage_workflow_fix_enabled; then
+            printf 'workflow-backed alert produced no eligible workflow diff'
+            return 0
+        fi
         printf 'workflow-backed alert skipped before model dispatch in source-only autofix mode'
         return 0
     fi
