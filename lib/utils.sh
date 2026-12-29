@@ -1131,6 +1131,7 @@ ${_RALPH_COLOR_CYAN}Ralph - AI-Powered Development Assistant${_RALPH_COLOR_NC}
 
 ${_RALPH_COLOR_YELLOW}Usage:${_RALPH_COLOR_NC}
     $0 [OPTIONS]
+    $0 cti {scan|report|detect} --repo OWNER/REPO [--config FILE]
 
 ${_RALPH_COLOR_YELLOW}Options:${_RALPH_COLOR_NC}
     ${_RALPH_COLOR_GREEN}--init${_RALPH_COLOR_NC}                  Smart project initialization
