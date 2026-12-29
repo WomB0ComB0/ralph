@@ -12,7 +12,7 @@ git init -qb main
 git config user.email nobody@example.invalid
 git config user.name test
 git remote add origin git@github.com:acme/app.git
-echo 'print(1)' > main.py
+printf '%s\n' 'print(1)' '# aaa' > main.py
 echo 'print(2)' > second.py
 echo 'touch EXECUTED' > .ralphrc
 ln -s main.py linked
@@ -32,6 +32,7 @@ if pathlib.Path(sys.argv[0]).name == 'curl':
     assert 'GH_TOKEN' not in os.environ and args[0]=='-q' and '--noproxy' in args
     assert args[-1].startswith('http://127.0.0.1:11434/api/')
     data = json.load(sys.stdin)
+    assert data['model']=='coder:local'
     if args[-1].endswith('/show'):
         print(json.dumps({'remote_host':'https://invalid'} if mode=='cloud' else {'details':{'format':'gguf'}}))
         sys.exit()
@@ -40,6 +41,7 @@ if pathlib.Path(sys.argv[0]).name == 'curl':
     edits = [dict(path='main.py',before='print(1)',after='print(3)')]
     if mode=='escape': edits[0]['path']='../outside'
     if mode=='wrong': edits[0]['before']='mismatch'
+    if mode=='overlap': edits[0]['before']='aa'
     if mode=='syntax': edits[0]['after']='print('
     if mode=='nothing': edits=[]
     if mode=='slow': time.sleep(.6)
@@ -63,14 +65,15 @@ if args[:2]==['agent-task','create']:
     else:
         print(url+'/agent-sessions/'+sid)
 elif args[:2]==['agent-task','view']:
-    assert sid in args
-    print(json.dumps(dict(id=sid,state='in_progress' if mode=='pending' else 'completed',
+    sid=args[2]
+    assert '--json' in args
+    print(json.dumps(dict(id=sid,state='in_progress' if mode in ('pending','wrong-base-pending') else 'completed',
         repository='acme/app',pullRequestNumber=23,pullRequestUrl=url if mode!='mismatch' else url+'0')))
 elif args[0]=='api' and 'repos/acme/app/pulls/23' in args:
     if mode=='offline': sys.exit(1)
     repo={'full_name':'acme/app'}
     print(json.dumps(dict(number=23,html_url=url,state='open',merged=False,changed_files=int(mode!='empty'),
-        base=dict(ref='main' if mode!='wrong-base' else 'other',repo=repo),
+        base=dict(ref='main' if mode not in ('wrong-base','wrong-base-pending') else 'other',repo=repo),
         head=dict(ref='copilot/solution',repo=repo,sha='a'*40))))
 else:
     raise RuntimeError('unexpected invocation')
@@ -118,7 +121,7 @@ check('-print(1)' in patch and '+print(3)' in patch,'patch from HEAD')
 check(Path('main.py').read_text()=='DIRTY\n','failed to isolate checkout')
 subprocess.run(['git','apply','--cached','--check'],input=patch,text=True,check=True)
 call('run',a['id'],fail=True)
-for m in ('escape','wrong','nothing','syntax','cloud'):
+for m in ('escape','wrong','nothing','syntax','cloud','overlap'):
     mode(m)
     t=call(*local,'--key',m)
     call('run',t['id'],fail=True)
@@ -134,7 +137,12 @@ call('run',t['id'],fail=True)
 check(p.wait(5)==0,'worker finishes')
 mode('ok')
 r=call(*remote,'--key','ticket')
+check(call(*remote[:4],'ACME/App','--base','main','--key','ticket')['id']==r['id'],'case-insensitive repo')
 call(*local,'--key','ticket',fail=True)
+subprocess.run(['git','remote','set-url','origin','git@github.com:acme/other.git'],check=True)
+call('run',r['id'],'--apply',fail=True)
+check(call('status',r['id'])['state']=='queued','changed origin rejected before claim')
+subprocess.run(['git','remote','set-url','origin','git@github.com:acme/app.git'],check=True)
 call('run',r['id'],fail=True)
 call('worker','--provider','copilot','--once',fail=True)
 check(not (home/'sent').exists(),'dispatch must be explicit')
@@ -151,14 +159,20 @@ mode('ok')
 ready=call('check',r['id'])
 check(ready['state']=='pr_open' and ready['pr']==23 and ready['head']=='a'*40,'actual PR')
 check((home/'sent').read_text()=='1\n','poll never resubmits')
-for m in ('failed','ambiguous','bad-url','pr-only'):
+for idx,m in enumerate(('failed','ambiguous','bad-url','pr-only'),2):
     mode(m)
     r=call(*remote,'--key',m)
     call('run',r['id'],'--apply',fail=True)
     check(call('status',r['id'])['state']=='uncertain',m)
     call('run',r['id'],'--apply',fail=True)
     mode('ok')
-    check(call('check',r['id'],'--session','11111111-1111-1111-1111-111111111111')['state']=='pr_open','adopt after review')
+    call('check',r['id'],'--session','11111111-1111-1111-1111-111111111111',fail=True)
+    sid=f'{idx:08d}-1111-1111-1111-111111111111'
+    mode('wrong-base-pending')
+    call('check',r['id'],'--session',sid,fail=True)
+    check(call('status',r['id'])['state']=='uncertain','cannot bind an unrelated pending PR')
+    mode('ok')
+    check(call('check',r['id'],'--session',sid)['state']=='pr_open','adopt after review')
 check((home/'sent').read_text()=='1\n'*5,'one create attempt per remote task')
 x=call(*remote,'--key','cancel')
 check(call('cancel',x['id'])['state']=='cancelled','cancel before dispatch')
@@ -166,6 +180,12 @@ call('run',x['id'],'--apply',fail=True)
 call('forget',x['id'],fail=True)
 call('forget',x['id'],'--apply')
 call('status',x['id'],fail=True)
+check(call(*local,'--key','cancel')['id']!=x['id'],'old ID cannot run new content')
+for legacy in ('jules','jules-cli'):
+    pre=subprocess.run(['/bin/bash','-c',
+        'source "$1/lib/utils.sh"; source "$1/lib/engine.sh"; run_ai_with_fallback "$2" engineer task log out',
+        'test',str(Path(os.environ['RALPH']).parent),legacy],capture_output=True,text=True,timeout=5)
+    check(pre.returncode==2 and 'ralph tasks' in pre.stdout+pre.stderr,'retired provider exits early')
 check(not Path('EXECUTED').exists(),'bypass project config')
 check(not Path('../outside').exists(),'path confinement')
 check(Path('main.py').read_text()=='DIRTY\n','original checkout unchanged')

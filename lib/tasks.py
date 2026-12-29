@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -46,10 +47,11 @@ def connect(scope):
         PRAGMA synchronous=FULL;
         PRAGMA max_page_count=8192;
         CREATE TABLE IF NOT EXISTS tasks(
-            id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, provider TEXT NOT NULL,
+            id TEXT PRIMARY KEY, ticket TEXT UNIQUE, fingerprint TEXT NOT NULL, provider TEXT NOT NULL,
             spec TEXT NOT NULL, prompt TEXT, state TEXT NOT NULL, created INTEGER NOT NULL,
             updated INTEGER NOT NULL, session TEXT, pr INTEGER, head TEXT, patch TEXT, digest TEXT
         );
+        CREATE UNIQUE INDEX IF NOT EXISTS sessions ON tasks(lower(session)) WHERE session IS NOT NULL;
         CREATE INDEX IF NOT EXISTS pending ON tasks(provider,state,created);
     """)
     return db
@@ -67,7 +69,7 @@ def worker_lock(db):
             raise Refused("another worker owns this checkout") from None
         # No live worker can own either state now. Never replay a lost remote request.
         db.execute("""UPDATE tasks SET state=CASE state WHEN 'dispatching' THEN 'uncertain'
-                      ELSE 'failed' END, updated=unixepoch() WHERE state IN ('running','dispatching')""")
+                      ELSE 'failed' END, updated=strftime('%s','now') WHERE state IN ('running','dispatching')""")
         yield
     finally:
         os.close(fd)
@@ -103,18 +105,21 @@ def submit(db, args, scope):
     require(0 < len(raw) <= 8192 and raw.strip(), "provide up to 8192 bytes of task text on stdin")
     text = providers.clean(raw.decode().strip())
     fingerprint = sha(encode([spec, text]))
-    tid = sha(encode([scope, args.key, None if args.key else fingerprint]))[:24]
+    ticket = sha(args.key) if args.key else None
+    tid = sha(encode([scope, ticket, fingerprint]))[:24]
     db.execute("BEGIN IMMEDIATE")
     with db:
         old = db.execute("SELECT fingerprint FROM tasks WHERE id=?", (tid,)).fetchone()
         if old:
             require(old[0] == fingerprint, "task key already bound to different input")
         else:
+            require(not db.execute("SELECT 1 FROM tasks WHERE ticket=?", (ticket,)).fetchone(),
+                    "task key already bound to different input")
             require(db.execute("SELECT count(*) FROM tasks").fetchone()[0] < 256,
                     "queue full, forget reviewed receipts explicitly")
-            db.execute("""INSERT INTO tasks(id,fingerprint,provider,spec,prompt,state,created,updated)
-                         VALUES(?,?,?,?,?,'queued',unixepoch(),unixepoch())""",
-                       (tid, fingerprint, args.provider, encode(spec), text))
+            db.execute("""INSERT INTO tasks(id,ticket,fingerprint,provider,spec,prompt,state,created,updated)
+                         VALUES(?,?,?,?,?,?,'queued',strftime('%s','now'),strftime('%s','now'))""",
+                       (tid, ticket, fingerprint, args.provider, encode(spec), text))
         return receipt(get(db, tid))
 
 
@@ -136,24 +141,27 @@ def dispatch(db, args):
         spec = json.loads(row["spec"])
         require(row["state"] == "queued" and row["provider"] == spec["provider"] and
                 row["fingerprint"] == sha(encode([spec, row["prompt"]])), "not a pending request")
+        if remote:
+            require(shutil.which("gh"), "install GitHub CLI with agent-task support")
+            providers.target(spec["repo"], spec["base"])
         # The intent is durable before provider I/O. Drop the private prompt at claim time.
-        changed = db.execute("""UPDATE tasks SET state=?,prompt=NULL,updated=unixepoch()
+        changed = db.execute("""UPDATE tasks SET state=?,prompt=NULL,updated=strftime('%s','now')
                              WHERE id=? AND state='queued' AND fingerprint=?""",
                              ("dispatching" if remote else "running", tid, row["fingerprint"]))
         require(changed.rowcount == 1, "claim conflict")
         try:
             if remote:
                 value = providers.create(spec, row["prompt"], tid)
-                db.execute("""UPDATE tasks SET session=?,pr=?,state=?,updated=unixepoch()
+                db.execute("""UPDATE tasks SET session=?,pr=?,state=?,updated=strftime('%s','now')
                              WHERE id=?""", (value.get("session"), value.get("pr"),
                                              "submitted" if value.get("session") else "uncertain", tid))
                 require(value.get("session"), "missing session receipt")
             else:
                 patch = providers.draft(spec, row["prompt"])
-                db.execute("""UPDATE tasks SET patch=?,digest=?,state='patch_ready',updated=unixepoch()
+                db.execute("""UPDATE tasks SET patch=?,digest=?,state='patch_ready',updated=strftime('%s','now')
                               WHERE id=?""", (patch, sha(patch), tid))
         except BaseException:
-            db.execute("""UPDATE tasks SET state=?,updated=unixepoch()
+            db.execute("""UPDATE tasks SET state=?,updated=strftime('%s','now')
                           WHERE id=? AND state IN ('dispatching','running')""",
                        ("uncertain" if remote else "failed", tid))
             if remote:
@@ -170,9 +178,13 @@ def check(db, args):
         require(not args.session or (row["state"] == "uncertain" and not row["session"]),
                 "cannot replace a session")
         # Manual association is only for a missing create receipt. No create on this path.
-        data = providers.inspect_session(json.loads(row["spec"]), args.session or row["session"], row["pr"])
+        if args.session:
+            require(not db.execute("SELECT 1 FROM tasks WHERE lower(session)=lower(?)",
+                                   (args.session,)).fetchone(), "session is already bound")
+        data = providers.inspect_session(json.loads(row["spec"]), args.session or row["session"],
+                                         row["pr"], adopting=bool(args.session))
         db.execute("""UPDATE tasks SET session=:session,pr=:pr,state=:state,head=:head,
-                      updated=unixepoch() WHERE id=:id""", dict(data, id=args.id))
+                      updated=strftime('%s','now') WHERE id=:id""", dict(data, id=args.id))
         return receipt(get(db, args.id))
 
 
@@ -186,7 +198,7 @@ def handle(db, args, scope):
     if args.command == "check":
         return check(db, args)
     if args.command == "cancel":
-        changed = db.execute("""UPDATE tasks SET state='cancelled',prompt=NULL,updated=unixepoch()
+        changed = db.execute("""UPDATE tasks SET state='cancelled',prompt=NULL,updated=strftime('%s','now')
                               WHERE id=? AND state='queued'""", (args.id,))
         require(changed.rowcount == 1, "only queued tasks can be cancelled here")
     if args.command == "forget":
