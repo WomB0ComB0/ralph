@@ -66,6 +66,10 @@ JSON
     exit 0
     ;;
   "triage "*)
+    if [ -n "${RALPH_TARGETS:-}" ]; then echo 'unexpected RALPH_TARGETS' >> "$RALPH_CALL_LOG"; fi
+    if [ "$3" = "--apply" ]; then
+      printf 'scope:%s\n' "$(cat "$RALPH_PATROL_TARGETS_FILE" 2>/dev/null)" >> "$RALPH_CALL_LOG"
+    fi
     if [ "$1 $2 $3" = "triage --fix-ci --apply" ] || [ "$1 $2 $3" = "triage --fix-security --apply" ]; then
       printf 'targets:%s\n' "$(cat "$RALPH_TARGETS_FILE" 2>/dev/null)" >> "$RALPH_CALL_LOG"
     fi
@@ -141,19 +145,20 @@ RALPH_BIN="$TMP/ralph.sh" "$R/scripts/org-patrol" --mode fix-ci-apply --org demo
 eq "fix-ci-apply without code-write targets exits 0" 0 "$rc"
 ! grep -qx 'triage --fix-ci --apply' "$RALPH_CALL_LOG" && ok "fix-ci-apply skips triage without code-write opt-in" || bad "unguarded fix-ci-apply ran triage: $(cat "$RALPH_CALL_LOG")"
 grep -q 'has no approved targets' "$TMP/patrol-fix-ci-apply-guard.out" && ok "fix-ci-apply explains missing code-write opt-in" || bad "missing code-write opt-in warning: $(cat "$TMP/patrol-fix-ci-apply-guard.out")"
-
+! grep -Eq '^triage|^memory --sync' "$RALPH_CALL_LOG" && ok "missing approval skips verify and sync" || bad "apply effect without approval"
 : > "$RALPH_CALL_LOG"
-RALPH_BIN="$TMP/ralph.sh" "$R/scripts/org-patrol" --mode fix-ci-apply --org demo-org --targets-file "$TMP/patrol.targets" --code-write-targets 'demo-org/live,other-org/live demo-org/live' --no-synapse-check --no-resource-history >"$TMP/patrol-fix-ci-apply-allowed.out" 2>&1; rc=$?
+RALPH_TARGETS="other-org/live demo-org/archived" RALPH_BIN="$TMP/ralph.sh" "$R/scripts/org-patrol" --mode fix-ci-apply --org demo-org --targets-file "$TMP/patrol.targets" --code-write-targets 'demo-org/live,other-org/live demo-org/live' --no-synapse-check --no-resource-history >"$TMP/patrol-fix-ci-apply-allowed.out" 2>&1; rc=$?
 eq "fix-ci-apply with matching code-write target exits 0" 0 "$rc"
 grep -qx 'triage --fix-ci --apply' "$RALPH_CALL_LOG" && ok "fix-ci-apply runs triage after code-write opt-in" || bad "guarded fix-ci-apply did not run triage: $(cat "$RALPH_CALL_LOG")"
 grep -qx 'targets:demo-org/live' "$RALPH_CALL_LOG" && ok "fix-ci-apply narrows triage targets to approved discovered repos" || bad "fix-ci-apply did not narrow targets: $(cat "$RALPH_CALL_LOG")"
 grep -q 'code-write target filter: 1 approved target(s)' "$TMP/patrol-fix-ci-apply-allowed.out" && ok "fix-ci-apply reports approved target count" || bad "missing approved target count: $(cat "$TMP/patrol-fix-ci-apply-allowed.out")"
-
+eq "fix and verification get only the approved intersection" 2 "$(grep -cx 'scope:demo-org/live' "$RALPH_CALL_LOG")"
+! grep -q 'unexpected RALPH_TARGETS' "$RALPH_CALL_LOG" && ok "patrol clears inherited targets" || bad "broader inherited target list reached triage"
 : > "$RALPH_CALL_LOG"
 RALPH_BIN="$TMP/ralph.sh" "$R/scripts/org-patrol" --mode fix-security-apply --org demo-org --targets-file "$TMP/patrol.targets" --code-write-targets 'other-org/live' --no-synapse-check --no-resource-history >"$TMP/patrol-fix-security-apply-empty.out" 2>&1; rc=$?
 eq "fix-security-apply with no discovered approved target exits 0" 0 "$rc"
 ! grep -qx 'triage --fix-security --apply' "$RALPH_CALL_LOG" && ok "fix-security-apply skips triage when approved targets are absent from discovery" || bad "empty filtered fix-security-apply ran triage: $(cat "$RALPH_CALL_LOG")"
-
+! grep -Eq '^triage|^memory --sync' "$RALPH_CALL_LOG" && ok "empty intersection skips verify and sync" || bad "apply effect outside approved targets"
 echo "== org-patrol runs verify-fixes after an apply fix pass =="
 : > "$RALPH_CALL_LOG"
 RALPH_BIN="$TMP/ralph.sh" "$R/scripts/org-patrol" --mode fix-ci-apply --org demo-org --targets-file "$TMP/patrol.targets" --code-write-targets 'demo-org/live' --no-synapse-check --no-resource-history >/dev/null 2>&1; rc=$?

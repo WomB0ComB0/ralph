@@ -302,6 +302,9 @@ if [[ "$code_write_apply" == "1" ]]; then
     fi
 fi
 
+# Patrol owns its discovered scope. Never inherit a broader interactive allowlist.
+unset RALPH_TARGETS
+export RALPH_PATROL_TARGETS_FILE="$triage_targets_file"
 export RALPH_TARGETS_FILE="$triage_targets_file"
 export RALPH_SIGNAL_REWRITE_MIN_SECONDS="${RALPH_SIGNAL_REWRITE_MIN_SECONDS:-3600}"
 if [[ "$skip_triage" == "1" ]]; then
@@ -314,20 +317,17 @@ if [[ "$triage_rc" -ne 0 ]]; then
     exit "$triage_rc"
 fi
 
-case "$mode" in
-    fix-ci-apply|fix-security-apply)
+if [[ "$skip_triage" != "1" ]]; then
+    if [[ "$code_write_apply" == "1" ]]; then
         printf 'verifying ralph fix PRs (ready-to-merge queue)...\n'
         "$ralph_bin" triage --verify-fixes --apply || printf 'WARNING: verify-fixes pass failed\n' >&2
-        ;;
-esac
-
-# Compounding memory: push verified skills + mined themes into Synapse.
-# Apply-modes only — report/dry modes must stay side-effect-free. Fail-open;
-# a sync failure must never fail the patrol tick.
-case "$mode" in
-    suggest-apply|fix-ci-apply|fix-security-apply)
-        "$ralph_bin" memory --sync || printf 'WARNING: memory --sync failed (non-fatal)\n' >&2 ;;
-esac
+    fi
+    # All apply effects require an active scope. Optional sync is fail-open.
+    case "$mode" in
+        suggest-apply|fix-ci-apply|fix-security-apply)
+            "$ralph_bin" memory --sync || printf 'WARNING: memory --sync failed (non-fatal)\n' >&2 ;;
+    esac
+fi
 
 if [[ "$resource_history" == "1" ]]; then
     resource_history_file="${RALPH_RESOURCE_HISTORY_FILE:-$log_dir/resource-history.jsonl}"
