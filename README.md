@@ -248,6 +248,12 @@ enabled by these commands. See the [operator guide](docs/PERSISTENCE.md) for
 source grants, versioned facts, explicit cross-project comparisons, replaying
 feedback, limits and revocation.
 
+For frequent local calls on Linux, run `./install.sh --fast` in a trusted
+checkout, then keep `ralph agent serve` open in one terminal. After `ready`,
+the installed C client can reuse the same Python process from another terminal.
+Stopping the worker restores one-shot execution. See [performance and
+recovery](docs/PERSISTENCE.md#fast-local-commands-on-linux) for details.
+
 ### Copilot
 
 ```bash

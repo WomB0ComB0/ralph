@@ -42,8 +42,9 @@ replay over months. Run with a temporary HOME and no credentials or external cal
 
 Requires Python 3.11+ with SQLite and a POSIX filesystem. Run from a trusted
 account with a trusted Ralph installation. The command also works through the
-symlink created by `install.sh`. All outputs are JSON except help, errors and
-`outbox --text`. Dates in JSON are epoch seconds. Durations are in seconds.
+symlink created by `install.sh`. All outputs are JSON except help, errors,
+`serve` startup and `outbox --text`. Dates in JSON are epoch seconds. Durations
+are in seconds.
 
 ### First review
 
@@ -151,6 +152,57 @@ rechecks history in the write transaction. Only an active event goal with no
 outstanding change can be tuned. Use `ralph agent goal rollback exits --project app`
 to restore the previous value. Replay cannot measure missed opportunities or
 guarantee future performance. It never modifies Ralph's skills or grants.
+
+### Fast local commands on Linux
+
+For repeated commands, keep one interpreter and argument parser ready. Build
+from a trusted checkout with a C11 compiler, Linux with `/proc`, and the usual
+Python and SQLite runtime. This replaces the user-local `ralph` symlink.
+
+```bash
+./install.sh --fast
+"$HOME/.local/bin/ralph" agent serve
+```
+
+After `ready`, use the same account and state home in another terminal.
+
+```bash
+ralph agent tick --project app --once
+ralph agent stats --project app
+```
+
+The native client passes other Ralph commands to Bash unchanged. To try the
+client without installing it, run `./scripts/build-agent-client` and invoke
+`./lib/ralph-fast` directly. The checkout's `./ralph.sh agent` also uses the
+client when built. Stop the foreground worker with Ctrl+C or SIGTERM. It never
+schedules ticks. To remove the optimization, run `./install.sh` and then
+`rm -f lib/ralph-fast` in that checkout. Rebuild and restart after updates.
+
+- One worker per state directory serves requests sequentially. It uses a
+  private mode-0600 named pipe and one randomly named reply pipe per client.
+  Pipe contents stay in memory. All processes running as this OS user are
+  trusted. No network listener, project shell configuration or service install
+  is involved.
+- Each request reopens SQLite, checks state permissions, and follows the same
+  transaction and grant checks as a fresh process. No grants, project files or
+  facts are cached. Existing v1 databases build three additional indexes on
+  first use. Allow some time and free space for that first operation.
+- With no listener or an argument list too large for one atomic 4 KiB request,
+  the client starts Python once. Unsafe paths and incompatible workers fail
+  closed. The client waits up to ten seconds for transport. A lost reply can
+  follow a committed write. If exit 75 reports an unknown outcome, check the
+  project, inbox or outbox before retrying. The client never resends a write
+  after handing it to the worker.
+
+To measure your own setup, the following benchmark creates throwaway projects,
+checks each result and reports median and p95 wall times in milliseconds. The
+last command starts and stops its own worker outside the measured rounds.
+
+```bash
+python3 -IB tests/bench_agent.py --runs 40
+python3 -IB tests/bench_agent.py --runs 40 --native
+python3 -IB tests/bench_agent.py --runs 40 --native --serve
+```
 
 ### Scheduling and recovery
 

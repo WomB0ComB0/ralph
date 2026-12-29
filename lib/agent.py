@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing
 from datetime import datetime, UTC
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -28,9 +29,11 @@ def utc(value):
     return int(datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC).timestamp())
 
 
+@lru_cache(maxsize=1)
 def parser():
     root = Parser(prog="ralph agent", description="Local goals and review queue. Times in UTC, durations in seconds.")
     commands = root.add_subparsers(dest="command", required=True)
+    commands.add_parser("serve", help="keep a foreground local worker ready for the Linux C client")
 
     def scoped(group, name, help_text=None):
         cmd = group.add_parser(name, help=help_text)
@@ -116,6 +119,7 @@ def digest(db, names, now):
 def execute(argv, now=None):
     args = parser().parse_args(argv)
     command = args.command
+    store.require(command != "serve", "cannot start a nested worker")
     # argparse normally takes the last value. Never silently change a capability
     # or destination when a caller accidentally passed two different flags.
     options = [a.partition("=")[0] for a in argv if a.startswith("--")
@@ -166,9 +170,15 @@ def execute(argv, now=None):
             raise ValueError("unknown command")
 
 
-def main():
+def main(argv=None):
     try:
-        result = execute(sys.argv[1:])
+        if argv is None:
+            argv = sys.argv[1:]
+            if argv[:1] == ["serve"]:
+                parser().parse_args(argv)
+                from agent_worker import serve
+                return serve(main)
+        result = execute(argv)
         print(result if isinstance(result, str) else json.dumps(result, sort_keys=True, allow_nan=False))
         return 75 if isinstance(result, dict) and result.get("blocked") else 0
     except store.Deferred:

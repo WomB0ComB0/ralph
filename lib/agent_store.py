@@ -47,6 +47,15 @@ CREATE TABLE IF NOT EXISTS outbox (
 CREATE INDEX IF NOT EXISTS pending ON outbox(project,feedback,withdrawn,id);
 """
 
+# Keep each rolling window in eviction order, separate from pending work.
+# These are additive, so older v1 clients can continue to read/write the DB.
+INDEXES = """
+CREATE INDEX IF NOT EXISTS event_history ON events(project,seen,seq) WHERE processed IS NOT NULL;
+CREATE INDEX IF NOT EXISTS delivery_history ON outbox(project,id)
+    WHERE feedback IS NOT NULL OR withdrawn IS NOT NULL;
+CREATE INDEX IF NOT EXISTS inbox ON events(project,seq);
+"""
+
 DAY = 86400
 MAX_PENDING = 1024
 HISTORY = 3072
@@ -92,7 +101,9 @@ def connect():
     version = db.execute("PRAGMA user_version").fetchone()[0]
     require(version in (0, 1), "unsupported agent database version")
     if version == 0:
-        db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + facts.SCHEMA + "PRAGMA user_version=1; COMMIT;")
+        db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + facts.SCHEMA + INDEXES + "PRAGMA user_version=1; COMMIT;")
+    else:
+        db.executescript(INDEXES)
     return db
 
 
@@ -147,13 +158,12 @@ def register(db, args):
 
 
 def enqueue(db, name, now, kind, uid, evidence):
-    before = db.execute("SELECT kind FROM events WHERE project=? AND uid=?", (name, uid)).fetchone()
+    before = db.execute("SELECT kind,seen,seq FROM events WHERE project=? AND uid=?", (name, uid)).fetchone()
     if before:
-        require(before[0] == kind, "event ID previously used for a different kind")
+        require(before["kind"] == kind, "event ID previously used for a different kind")
         # Keep still-observed source artifacts hot when the rolling window advances.
-        if not uid.startswith("manual:"):
-            db.execute("UPDATE events SET seen=? WHERE project=? AND uid=? AND seen<?",
-                       (now, name, uid, now))
+        if not uid.startswith("manual:") and before["seen"] < now:
+            db.execute("UPDATE events SET seen=? WHERE seq=?", (now, before["seq"]))
         return False
     db.execute("INSERT INTO events(project,uid,kind,observed,evidence,seen) VALUES(?,?,?,?,?,?)",
                (name, uid, kind, now, json.dumps(evidence), now))
@@ -186,33 +196,34 @@ def check_root(p):
 def ingest(db, name, now):
     p = project(db, name)
     root = check_root(p)
-    cursors = dict(db.execute("SELECT source,cursor FROM sources WHERE project=? AND retry_at<=?",
-                              (name, now)))
-    due = set(cursors)
+    due = db.execute("""SELECT source,cursor,failures,retry_at,last_complete FROM sources
+                        WHERE project=? AND retry_at<=?""", (name, now)).fetchall()
+    if not due:
+        return 0
     # Leave room for a whole source snapshot. Drain a full inbox before scanning again.
     depth = db.execute("SELECT count(*) FROM events WHERE project=? AND processed IS NULL",
                        (name,)).fetchone()[0]
-    if not due or depth > MAX_PENDING - 256:
+    if depth > MAX_PENDING - 256:
         return 0
-    events, gaps = agent_sources.collect(root, due, cursors, expected_root=(p["device"], p["inode"]))
+    cursors = {row["source"]: row["cursor"] for row in due}
+    events, gaps = agent_sources.collect(root, set(cursors), cursors, expected_root=(p["device"], p["inode"]))
     check_root(p)
     added = sum(enqueue(db, name, now, *event) for event in events)
-    for source in due:
+    for prior in due:
+        source = prior["source"]
         if cursors[source] is None:
-            prior = db.execute("SELECT failures,last_complete FROM sources WHERE project=? AND source=?",
-                               (name, source)).fetchone()
             if prior["last_complete"] is None and not prior["failures"]:
                 continue
             gaps.append(source)
             cursors[source] = 0
-        db.execute("UPDATE sources SET cursor=? WHERE project=? AND source=? AND cursor!=?",
-                   (cursors[source], name, source, cursors[source]))
         if source in gaps:
-            db.execute("""UPDATE sources SET retry_at=?+min(3600,60 << failures),
-                          failures=min(6,failures+1) WHERE project=? AND source=?""", (now, name, source))
-        else:
-            db.execute("UPDATE sources SET failures=0,retry_at=0,last_complete=? WHERE project=? AND source=?",
-                       (now, name, source))
+            db.execute("""UPDATE sources SET cursor=?,retry_at=?+min(3600,60 << failures),
+                          failures=min(6,failures+1) WHERE project=? AND source=?""",
+                       (cursors[source], now, name, source))
+        elif (prior["cursor"] != cursors[source] or prior["failures"] or prior["retry_at"]
+              or prior["last_complete"] != now):
+            db.execute("""UPDATE sources SET cursor=?,failures=0,retry_at=0,last_complete=?
+                          WHERE project=? AND source=?""", (cursors[source], now, name, source))
     return added
 
 
@@ -292,13 +303,15 @@ def stats(db, name):
                count(*) FILTER(WHERE feedback='useful') AS useful,
                count(*) FILTER(WHERE feedback='noise') AS noise
         FROM outbox WHERE project=?""", (name,)).fetchone()))
-    result.update(dict(db.execute("""
-        SELECT count(*) FILTER(WHERE processed IS NULL) AS queued, coalesce(sum(suppressed),0) AS suppressed
-        FROM events WHERE project=?""", (name,)).fetchone()))
     # Snapshot size must be independent of caller-chosen manual event names.
-    result["events"] = dict(db.execute("""
-        SELECT CASE WHEN kind LIKE 'manual.%' THEN 'manual' ELSE kind END AS category, count(*)
-        FROM events WHERE project=? GROUP BY category""", (name,)))
+    result.update(queued=0, suppressed=0, events={})
+    for category, count, queued, suppressed in db.execute("""
+        SELECT CASE WHEN kind LIKE 'manual.%' THEN 'manual' ELSE kind END AS category, count(*),
+               count(*) FILTER(WHERE processed IS NULL), coalesce(sum(suppressed),0)
+        FROM events WHERE project=? GROUP BY category""", (name,)):
+        result["events"][category] = count
+        result["queued"] += queued
+        result["suppressed"] += suppressed
     result["gaps"] = gaps(db, name)
     return result
 
@@ -321,12 +334,17 @@ def deliver(db, g, now, receipt, evidence):
 def dispatch(db, name, now):
     check_root(project(db, name))
     expire(db, name, now)
-    summary = stats(db, name)
-    slots = MAX_PENDING - summary["pending"]
+    timers = db.execute("""SELECT * FROM goals WHERE project=? AND state='active' AND due<=?
+                           ORDER BY due,name""", (name, now)).fetchall()
+    # Only timers need a history snapshot. Take it once, before any delivery.
+    summary = stats(db, name) if timers else None
+    outstanding = summary["pending"] if summary else db.execute("""
+        SELECT count(*) FROM outbox WHERE project=? AND feedback IS NULL AND withdrawn IS NULL""",
+        (name,)).fetchone()[0]
+    slots = MAX_PENDING - outstanding
     delivered = 0
     blocked = False
-    for g in db.execute("""SELECT * FROM goals WHERE project=? AND state='active' AND due<=?
-                           ORDER BY due,name""", (name, now)).fetchall():
+    for g in timers:
         if delivered >= slots:
             blocked = True
             break
@@ -355,7 +373,8 @@ def dispatch(db, name, now):
                   AND processed IS NOT NULL ORDER BY seen DESC,seq DESC LIMIT -1 OFFSET ?)""", (name, HISTORY))
     remaining = db.execute("SELECT count(*) FROM events WHERE project=? AND processed IS NULL",
                            (name,)).fetchone()[0]
-    return dict(delivered=delivered, queued=remaining, gaps=summary["gaps"], blocked=blocked)
+    return dict(delivered=delivered, queued=remaining,
+                gaps=summary["gaps"] if summary else gaps(db, name), blocked=blocked)
 
 
 def outbox(db, name, now):
@@ -363,13 +382,17 @@ def outbox(db, name, now):
                          ON o.goal=g.name AND o.project=g.project WHERE o.project=?
                          AND feedback IS NULL AND withdrawn IS NULL ORDER BY id LIMIT 100""", (name,))
     cards = []
+    notes = {}
     for row in rows:
         card = dict(row)
         card["evidence"] = json.loads(row["evidence"])
         # Keep a version pointer, never a second copy of the fact. A changed or
         # revoked note disappears even from previously delivered cards.
-        f = facts.lookup(db, name, row["context"], now) if row["fact_version"] else None
-        card["context"] = f if f and f["version"] == row["fact_version"] else None
+        key = row["context"]
+        if row["fact_version"] and key not in notes:
+            notes[key] = facts.lookup(db, name, key, now)
+        f = notes.get(key)
+        card["context"] = f.copy() if f and f["version"] == row["fact_version"] else None
         cards.append(card)
     return cards
 

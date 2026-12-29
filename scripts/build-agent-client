@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Build only on explicit request, never when running an agent command.
+set -euo pipefail
+root=$(cd -P "$(dirname "$0")/.." && pwd)
+if [[ $(uname -s) != Linux || ! -e /proc/self/exe ]]; then
+    echo 'ralph-fast requires Linux with /proc mounted' >&2
+    exit 2
+fi
+out=$(mktemp "$root/lib/.ralph-fast.XXXXXXXX")
+trap 'rm -f "$out"' EXIT
+"${CC:-cc}" -std=c11 -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wall -Wextra -Werror "$root/native/ralph_fast.c" -o "$out"
+chmod 755 "$out"
+mv -fT "$out" "$root/lib/ralph-fast"
