@@ -65,6 +65,29 @@ tests/unattended_soak.sh --cycles 2 --duration 120 --seed 42 \
 stubbed selected AI tool. It requires Docker, builds `ralph-sandbox:latest` if
 missing, and does not call a real model provider.
 
+## Measuring local overhead
+
+Run `python3 -ISB tests/bench_signals.py --signals 100 --runs 5` from a trusted
+checkout. It uses temporary resolved records, alternates the shell fallback and
+batched implementation, and reports nearest-rank p50 and p95 milliseconds for
+recall plus four resolution families. It includes shell and interpreter startup.
+Use more rounds for tail estimates. The efficiency suite runs a short sample
+without a speed threshold. Regression checks count work and verify output.
+
+`benchmark.sh` runs an actual provider. Use a disposable checkout with an
+existing `AGENTS.md`. It isolates the metrics ledger and measures the entire
+process with a monotonic clock. The report lists provider latency separately.
+Retries reserve estimated input tokens before each attempt. Provider billing
+and generated output tokens are outside that estimate.
+
+The headless watchdog reads no display counts. Interactive progress shows
+the current task, model and elapsed time. Completion still checks Beads.
+The watchdog uses metadata while quiet. Iteration boundaries independently
+read content, ignore private Ralph state and hash symlink targets as text.
+Provider summaries retain up to 2,048 bytes per redacted tail line. Complete
+output remains in the step trace. Memory blocks over 8,192 characters are
+skipped without discarding subsequent valid notes.
+
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every pull request and on pushes to `main`. The

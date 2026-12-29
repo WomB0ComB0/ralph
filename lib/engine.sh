@@ -1454,8 +1454,9 @@ run_ai_tool() {
 
     local executor_failure_reason=""
     local attempt_log
-    attempt_log=$(tail -c "+$((attempt_start+1))" "$log_file" 2>/dev/null | tail -n 80 | tail -c 65536 || true)
-    if executor_failure_reason=$(classify_executor_startup_failure "$(cat "$output_file" 2>/dev/null || true)"$'\n'"$attempt_log" "$exit_code"); then
+    attempt_log=$(tail -c "+$((attempt_start+1))" "$log_file" 2>/dev/null | tail -c 65536 | tail -n 80 || true)
+    if executor_failure_reason=$(classify_executor_startup_failure "$attempt_log" "$exit_code") ||
+       executor_failure_reason=$(_executor_failure_in_file "$output_file"); then
         [[ "$exit_code" -eq 0 ]] && exit_code=70
         printf 'executor_failure: %s\n' "$executor_failure_reason" >> "$log_file" 2>/dev/null || true
     fi
@@ -1480,6 +1481,31 @@ run_ai_tool() {
 
     return $exit_code
 }
+
+# Check diagnostics without copying the whole provider response into Bash.
+_executor_failure_in_file() {
+    local file=$1
+    [[ -s "$file" ]] || return 1
+    LC_ALL=C grep -aiqE '(bwrap:|bubblewrap:).*no permissions to create a new namespace|unprivileged_userns_clone|(failed to create|cannot create|operation not permitted).*namespace' "$file" || return 1
+    printf 'executor sandbox startup failure'
+}
+
+# Run logs are append-only between summaries. Start over on a new path or
+# truncation and scan only the suffix on subsequent iterations.
+_provider_count_log() {
+    local file=$1 size previous=0 delta
+    size=$(_file_size_bytes "$file")
+    if [[ "$file" == "${_RALPH_COUNTED_LOG:-}" ]] && (( size >= ${_RALPH_COUNTED_BYTES:-0} )); then
+        previous=${_RALPH_COUNTED_BYTES:-0}
+    else
+        _RALPH_COUNTED_LINES=0
+    fi
+    delta=$(tail -c "+$((previous+1))" "$file" 2>/dev/null | wc -l) || return 1
+    _RALPH_COUNTED_LINES=$(( ${_RALPH_COUNTED_LINES:-0} + delta ))
+    _RALPH_COUNTED_BYTES=$size
+    _RALPH_COUNTED_LOG=$file
+}
+
 
 # Run the AI tool with smart model management: try each model in build_model_chain (each with
 # the normal per-model retry/backoff). On a CAPACITY failure (rate limit / overload / quota /
@@ -1520,11 +1546,11 @@ _write_iteration_provider_summary_json() {
     [[ "$max_lines" -gt 40 ]] && max_lines=40
     output_lines=0; log_lines=0
     [[ -f "$output_file" ]] && output_lines=$(wc -l < "$output_file" 2>/dev/null | tr -d '[:space:]')
-    [[ -f "$log_file" ]] && log_lines=$(wc -l < "$log_file" 2>/dev/null | tr -d '[:space:]')
+    if [[ -f "$log_file" ]] && _provider_count_log "$log_file"; then log_lines=$_RALPH_COUNTED_LINES; fi
     output_tail="$step_dir/.provider-summary-output.tmp"
     log_tail="$step_dir/.provider-summary-log.tmp"
-    tail -n "$max_lines" "$output_file" 2>/dev/null | _ralph_redact_provider_transcript > "$output_tail" 2>/dev/null || : > "$output_tail"
-    tail -n "$max_lines" "$log_file" 2>/dev/null | _ralph_redact_provider_transcript > "$log_tail" 2>/dev/null || : > "$log_tail"
+    tail -n "$max_lines" "$output_file" 2>/dev/null | _ralph_redact_provider_transcript | LC_ALL=C cut -b 1-2048 > "$output_tail" 2>/dev/null || : > "$output_tail"
+    tail -n "$max_lines" "$log_file" 2>/dev/null | _ralph_redact_provider_transcript | LC_ALL=C cut -b 1-2048 > "$log_tail" 2>/dev/null || : > "$log_tail"
     # Never put a full transcript in argv. Parse the redacted tails and
     # test the completion marker against the full file, including long lines.
     local completed=false
@@ -1915,7 +1941,7 @@ execute_iteration() {
     local recent_changes=""
     local resource_context=""
     local user_provided_context=""
-    local prompt_content structured_prompt output
+    local prompt_content structured_prompt
 
     # Display iteration header
     print_header "$iteration" "$MAX_ITERATIONS" "${TOOL:-opencode}" "$SELECTED_MODEL"
@@ -2115,21 +2141,18 @@ execute_iteration() {
     end_ts=$(get_high_res_time)
     iteration_latency=$(echo "$end_ts - $start_ts" | bc 2>/dev/null || echo "0")
 
-    # Read output
-    output=$(cat "$temp_output" 2>/dev/null || echo "")
-
-    if [[ -z "$output" ]]; then
+    if [[ ! -s "$temp_output" ]]; then
         log_warning "AI tool produced no output"
     fi
 
-    # Capture any <memory>…</memory> notes the agent emitted into cross-project genetic memory.
-    extract_and_store_memories "$output"
+    # Read the transcript as a stream even when the response exceeds ARG_MAX.
+    extract_and_store_memories < "$temp_output"
 
     # Persist a per-step trace (prompt in, output out) for post-hoc observability.
     if [[ -n "$step_dir" ]]; then
         if mkdir -p "$step_dir" 2>/dev/null; then
             printf '%s' "$structured_prompt" > "$step_dir/prompt.txt" 2>/dev/null || true
-            printf '%s' "$output" > "$step_dir/output.txt" 2>/dev/null || true
+            cat "$temp_output" > "$step_dir/output.txt" 2>/dev/null || true
         fi
     fi
 
@@ -2273,7 +2296,7 @@ execute_iteration() {
     _run_manifest_heartbeat_safe iteration_complete "$iteration" 1
 
     # Check for completion signal
-    if [[ "$output" == *"<promise>COMPLETE</promise>"* ]]; then
+    if grep -qF '<promise>COMPLETE</promise>' "$temp_output"; then
         if [[ "${RALPH_REQUIRE_VERIFY_ON_COMPLETE:-1}" == "1" && "${verify_ok:-true}" != "true" ]]; then
             # Blocking verification gate: a COMPLETE promise is REJECTED while the
             # build/artifact checks are failing, so the loop cannot declare success
@@ -3606,16 +3629,27 @@ store_lesson() {
 # Each is flattened to one trimmed line. Portable awk (index/substr, no GNU-only features).
 _extract_memory_blocks() {
     awk '
-        { buf = buf $0 "\n" }
-        END {
-            s = buf
-            while ((a = index(s, "<memory>")) > 0) {
-                s = substr(s, a + 8)
+        {
+            s = $0
+            while (length(s)) {
+                if (!inside) {
+                    a = index(s, "<memory>")
+                    if (!a) break
+                    s = substr(s, a + 8)
+                    inside = 1
+                    oversized = 0
+                    m = ""
+                }
                 b = index(s, "</memory>")
-                if (b == 0) break
-                m = substr(s, 1, b - 1)
-                gsub(/[[:space:]]+/, " ", m); gsub(/^ +| +$/, "", m)
-                if (m != "") print m
+                piece = b ? substr(s, 1, b - 1) : s "\n"
+                if (length(m) + length(piece) > 8192) oversized = 1
+                if (!oversized) m = m piece
+                if (!b) break
+                if (!oversized) {
+                    gsub(/[[:space:]]+/, " ", m); gsub(/^ +| +$/, "", m)
+                    if (m != "") print m
+                }
+                inside = 0
                 s = substr(s, b + 9)
             }
         }'
@@ -3625,14 +3659,13 @@ _extract_memory_blocks() {
 # This is the real implementation behind the prompt's "save a memory" instruction — Ralph
 # scans the agent's output (as it does for <promise>COMPLETE</promise>) and stores them.
 extract_and_store_memories() {
-    local text="${1:-}" mem n=0
-    [[ -z "$text" ]] && return 0
+    local mem n=0
     while IFS= read -r mem; do
         [[ -z "$mem" ]] && continue
         store_lesson "$mem"
         n=$((n + 1))
         [[ $n -ge 10 ]] && break   # cap per iteration; store dedups + bounds to 50 overall
-    done < <(printf '%s\n' "$text" | _extract_memory_blocks)
+    done < <(if (( $# )); then _extract_memory_blocks <<< "$1"; else _extract_memory_blocks; fi)
     [[ $n -gt 0 ]] && log_info "Captured $n cross-project memory note(s) into genetic memory"
     return 0
 }

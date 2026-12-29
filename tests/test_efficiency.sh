@@ -120,7 +120,46 @@ consume_events > "$tmp/window"
 check test "$(grep -c 'worker' "$tmp/window")" = 64
 check test "$(wc -c < "$tmp/window")" -lt 70000
 check test "$(sqlite3 "$tmp/events.db" "SELECT count(*) FROM sqlite_master WHERE name='events_recent'")" = 1
+# Large output must never become an argv element or hide an early completion.
+: > "$tmp/log"
+printf '<promise>COMPLETE</promise>\n' > "$tmp/large"
+printf '%0250000d\n' 1 >> "$tmp/large"
+printf 'one\ntwo\n' >> "$tmp/log"
+_write_iteration_provider_summary_json "$tmp/step" 1 project_changed complete "$tmp/large" "$tmp/log"
+check jq -e '.transcript.signals.mentions_completion and .transcript.log_line_count==2' "$tmp/step/provider-summary.json"
+check test "$(wc -c < "$tmp/step/provider-summary.json")" -lt 20000
+printf 'three\n' >> "$tmp/log"
+_provider_count_log "$tmp/log"
+check test "$_RALPH_COUNTED_LINES" = 3
+printf 'one\n' > "$tmp/log"
+_provider_count_log "$tmp/log"
+check test "$_RALPH_COUNTED_LINES" = 1
+notes=$(printf '<memory>one\ntwo</memory><memory>%010000d</memory><memory>three</memory>' 0 | _extract_memory_blocks)
+check test "$notes" = $'one two\nthree'
+
+# Wall time must never be inferred from the successful provider rows.
+printf '%s\n' '{"latency":1,"tokens":7}' '{"latency":2,"tokens":9}' > "$tmp/metrics"
+python3 -ISB "$R/benchmark_analyzer.py" --input "$tmp/metrics" --wall-seconds 7 > "$tmp/report"
+check grep -Fq 'Full run wall time** 7.000s' "$tmp/report"
+check grep -Fq 'Recorded provider time** 3.000s' "$tmp/report"
+check grep -Fq '1.000s / 2.000s' "$tmp/report"
+
+# Exercise the benchmark driver against a fake entry point and a preexisting ledger.
+mkdir -p "$tmp/bench/.ralph/state"
+cp "$R/benchmark.sh" "$R/benchmark_analyzer.py" "$tmp/bench"
+touch "$tmp/bench/AGENTS.md"
+echo preserve > "$tmp/bench/.ralph/state/metrics.json"
+cat > "$tmp/bench/ralph.sh" <<'SH'
+#!/bin/bash
+if [[ $1 == cleanup-stats ]]; then exit 1; fi
+echo '{"latency":0.1,"tokens":12}' >> "$METRICS_FILE"
+SH
+chmod +x "$tmp/bench/ralph.sh"
+bash "$tmp/bench/benchmark.sh" 1
+check grep -q 'Full run wall time' "$tmp/bench/benchmark_report.md"
+check test "$(cat "$tmp/bench/.ralph/state/metrics.json")" = preserve
+
 # Include a small matched timing sample for human inspection only.
-bench=$(python3 -ISB "$R/tests/bench_signals.py" --runs 1 --signals 40)
+bench=$(python3 -ISB "$R/tests/bench_signals.py" --runs 5 --signals 40)
 check jq -e '.shell_p50_ms > 0 and .batch_p50_ms > 0' <<<"$bench"
 echo "TOTAL: $pass passed, 0 failed | $bench"
