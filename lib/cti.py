@@ -76,7 +76,10 @@ def policy(path, repo):
     cfg = read_json(path, 65536)
     require(isinstance(cfg, dict) and set(cfg) <= {"targets", "feeds", "allowed_urls", "custom", "watch"})
     targets = cfg["targets"]
-    require(type(targets) is dict and 1 <= len(targets) <= 100 and repo in targets)
+    require(type(targets) is dict and 1 <= len(targets) <= 100)
+    if repo is None and len(targets) == 1:
+        repo = next(iter(targets))
+    require(repo in targets)
     require(len({k.lower() for k in targets}) == len(targets))
     for name, location in targets.items():
         require(REPO.fullmatch(name) and ".." not in name and not name.endswith("/.")
@@ -150,6 +153,12 @@ def scan(root, repo, cfg, asset, refresh):
                collected_at=dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                incomplete=sorted(gaps), findings=correlate(rows, assets, repo, cfg))
     replay(doc, cfg, repo)
+    # A fresh scan invalidates review artifacts, even when the model is unavailable.
+    for name in ("review.json", "detections.json"):
+        prior = root / name
+        if os.path.lexists(prior):
+            regular(prior)
+            prior.unlink()
     save(path, doc)
     return doc
 
@@ -164,7 +173,7 @@ def main(argv):
     parser.add_argument("command", choices=["scan", "report", "detect"])
     parser.add_argument("--config", default=os.environ.get("RALPH_CTI_CONFIG",
                                                          Path.home() / ".config/ralph/cti.json"))
-    parser.add_argument("--repo", required=True)
+    parser.add_argument("--repo", help="exact owner/name (required for multiple configured targets)")
     parser.add_argument("--refresh", action="store_true", help="bypass the 15-minute cache")
     parser.add_argument("--once", action="store_true", help="one bounded scan (default)")
     for name in ("learn", "sync", "publish", "beads", "apply"):
@@ -182,6 +191,7 @@ def main(argv):
         parser.error("scan options")
     repo = args.repo
     cfg, asset = policy(args.config, repo)
+    repo = args.repo = repo or next(iter(cfg["targets"]))
     base = private(private(private(Path(".ralph")) / "artifacts") / "cti")
     with os.fdopen(os.open(base / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW |
                           os.O_NONBLOCK, 0o600), "rb") as lock:
@@ -189,6 +199,10 @@ def main(argv):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         owner, name = repo.split("/")
         root = private(private(base / owner) / name)
+        # Only interrupted writes from this operator can remain under the lock.
+        for leftover in root.glob(".write-*"):
+            regular(leftover)
+            leftover.unlink()
         if args.command == "scan":
             doc = scan(root, repo, cfg, asset, args.refresh or effects)
         else:
@@ -206,6 +220,10 @@ def main(argv):
             print(f"cti: draft for human review in {root}/detections.json")
         if args.analyze:
             import cti_review
+            prior = root / "review.json"
+            if os.path.lexists(prior):
+                regular(prior)
+                prior.unlink()
             try:
                 review = cti_review.analyze(doc)
             except Exception:
@@ -220,9 +238,15 @@ def main(argv):
                 for entry in directory.glob("*.json"):
                     regular(entry)
             # Recheck operator scope and inventory just before leaving the local boundary.
-            if policy(args.config, repo) != (cfg, asset) or cti_assets.inventory(asset)[0] != doc["assets"]:
+            if policy(args.config, repo) != (cfg, asset):
                 return 75
-            return cti_actions.apply(args, doc)
+            current, complete = cti_assets.inventory(asset)
+            if current != doc["assets"] or (not complete and args.resolve):
+                return 75
+            rc = cti_actions.apply(args, doc)
+            if rc:
+                print("cti: action deferred. Check evidence, permissions and deduplication.", file=sys.stderr)
+            return rc
     return 0
 
 

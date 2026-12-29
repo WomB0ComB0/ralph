@@ -190,13 +190,27 @@ def markdown(doc):
             out.append("None observed.")
         for f in hits:
             row = doc["evidence"][f["evidence"][0]]
-            label = row.get("indicator", f["key"])
+            label = defang(row["indicator"]) if "indicator" in row else f["key"]
+            if "ghsa" in row and "cve" in row:
+                label += " / " + row["ghsa"]
             if row.get("malware"):
                 label += " (malware advisory)"
             if f["asset"] is not None:
                 a = doc["assets"][f["asset"]]
-                label += f' — {a["ecosystem"]}/{a["name"]} {a["version"] or "unpinned"} in {a["path"]}'
-            out += [f'- **{f["score"]}/100** ' + chr(96) + defang(label) + chr(96),
+                pin = a["version"] or "unpinned"
+                path = a["path"]
+                relation = {True: "direct", False: "transitive", None: "unknown depth"}[a["direct"]]
+                label += f' — {a["ecosystem"]}/{defang(a["name"])} {pin} in {path} ({relation}, {a["surface"]})'
+            support = [doc["evidence"][i] for i in f["evidence"]]
+            reasons = ["KEV listed"] if any(r["source"] == "kev" for r in support) else []
+            for field in ("cvss", "epss"):
+                values = [r[field] for r in support if field in r]
+                if values:
+                    reasons.append(f"{field.upper()} {max(values):g}")
+            if f["asset"] is not None:
+                reasons.append("matched pin" if f["version_match"] else "check version")
+            detail = " · " + ", ".join(reasons) if reasons else ""
+            out += [f'- **{f["score"]}/100** ' + chr(96) + label + chr(96) + detail,
                     "  - Evidence " + ", ".join(defang(url) for url in f["citations"])]
             if row["source"] == "code-scanning":
                 out.append("  - Human review only. Select this repository and inspect " +

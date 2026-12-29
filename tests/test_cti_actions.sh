@@ -116,5 +116,5 @@ source "$R/lib/signals.sh"
 source "$R/lib/skills.sh"
 RALPH_SKILL_PROBATION_SECONDS=0 verify_skills
 jq -e '.verified==true' "$candidate" >/dev/null
-! grep -rF 'private-token' .ralph
+if grep -rqF 'private-token' .ralph; then exit 1; fi
 printf 'TOTAL: 27 passed, 0 failed\n'
