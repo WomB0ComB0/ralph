@@ -63,6 +63,52 @@ eq "scan transient GitHub failure -> rc 75" "75" "$scan_rc"
 printf '%s' "$scan_out" | grep -q 'incomplete triage scan' && ok "scan logs incomplete transient failure" || bad "missing transient warning: $scan_out"
 unset -f gh
 
+echo "== _triage_current_failed_runs: only failures that are still current =="
+# Newest first, as gh lists them. CI on main failed (#8) then went green (#9): fixed, drop it.
+# Lint on main: in-progress (#7) and cancelled (#6) runs say nothing, so the failure (#5) stands.
+# feature/gone was deleted after its run failed (#4); feature/live still exists (#3).
+CFR_RUNS='[
+ {"databaseId":9,"name":"CI","workflowName":"CI","headBranch":"main","url":"https://x/9","status":"completed","conclusion":"success","createdAt":"2026-12-28T10:00:00Z"},
+ {"databaseId":8,"name":"CI","workflowName":"CI","headBranch":"main","url":"https://x/8","status":"completed","conclusion":"failure","createdAt":"2026-12-27T10:00:00Z"},
+ {"databaseId":7,"name":"Lint","workflowName":"Lint","headBranch":"main","url":"https://x/7","status":"in_progress","conclusion":"","createdAt":"2026-12-28T09:00:00Z"},
+ {"databaseId":6,"name":"Lint","workflowName":"Lint","headBranch":"main","url":"https://x/6","status":"completed","conclusion":"cancelled","createdAt":"2026-12-28T08:00:00Z"},
+ {"databaseId":5,"name":"Lint","workflowName":"Lint","headBranch":"main","url":"https://x/5","status":"completed","conclusion":"failure","createdAt":"2026-12-28T07:00:00Z"},
+ {"databaseId":4,"name":"CI","workflowName":"CI","headBranch":"feature/gone","url":"https://x/4","status":"completed","conclusion":"failure","createdAt":"2026-12-26T10:00:00Z"},
+ {"databaseId":3,"name":"CI","workflowName":"CI","headBranch":"feature/live","url":"https://x/3","status":"completed","conclusion":"failure","createdAt":"2026-12-25T10:00:00Z"}
+]'
+CFR_LOG="$TMP/ghcalls-cfr"; : > "$CFR_LOG"
+gh() {
+    echo "gh $*" >> "$CFR_LOG"
+    case "$*" in
+        run\ list*) printf '%s' "$CFR_RUNS" ;;
+        api\ repos/o/r/branches*) printf 'main\nfeature/live\n' ;;
+        *) printf '[]\n' ;;
+    esac
+}
+cfr_ids() { _triage_current_failed_runs "$@" 2>/dev/null | jq -r '.[].databaseId' | paste -sd'|' -; }
+eq "fixed, cancelled-only and deleted-branch failures dropped" "5|3" "$(cfr_ids o/r 5)"
+eq "limit keeps the newest current failure" "5" "$(cfr_ids o/r 1)"
+grep -q 'run list --repo o/r --limit 100 ' "$CFR_LOG" && ok "reads a 100-run window of every conclusion" || bad "unexpected run list call: $(cat "$CFR_LOG")"
+grep -q -- '--status failure' "$CFR_LOG" && bad "still filters gh to failures only: $(cat "$CFR_LOG")" || ok "no --status failure filter (needs the green runs too)"
+: > "$CFR_LOG"; RALPH_TRIAGE_CI_WINDOW=30 cfr_ids o/r 5 >/dev/null
+grep -q 'run list --repo o/r --limit 30 ' "$CFR_LOG" && ok "RALPH_TRIAGE_CI_WINDOW sets the window" || bad "window knob ignored: $(cat "$CFR_LOG")"
+scan_ci=$(triage_scan_repo "o/r" 2>/dev/null | awk -F'\t' '$3=="ci"{print $4}' | paste -sd'|' -)
+eq "scan reports only current failures" "Lint failed on main|CI failed on feature/live" "$scan_ci"
+gh() { case "$*" in run\ list*) printf '%s' "$CFR_RUNS" ;; api\ repos/o/r/branches*) echo "HTTP 403: Resource not accessible" >&2; return 1 ;; *) printf '[]\n' ;; esac; }
+eq "unreadable branch list fails open (keeps every candidate)" "5|4|3" "$(cfr_ids o/r 5)"
+gh() { case "$*" in run\ list*) printf '%s' "$CFR_RUNS" ;; api\ repos/o/r/branches*) printf '' ;; *) printf '[]\n' ;; esac; }
+eq "empty branch list fails open" "5|4|3" "$(cfr_ids o/r 5)"
+gh() { case "$*" in run\ list*) printf '{"message":"Not Found"}' ;; *) printf '[]\n' ;; esac; }
+eq "error object -> no runs" "[]" "$(_triage_current_failed_runs o/r 5 2>/dev/null)"
+CFR_CAP="$TMP/cfr-fixci.txt"
+(
+    gh() { case "$*" in run\ list*) printf '%s' "$CFR_RUNS" ;; api\ repos/o/r/branches*) printf 'main\nfeature/live\n' ;; repo\ view*) echo "main" ;; *) printf '' ;; esac; }
+    _triage_apply_fix() { printf '%s %s' "$2" "$3" > "$CFR_CAP"; return 0; }
+    triage_autofix_ci "o/r" 0 >/dev/null 2>&1
+)
+eq "fix-ci targets the newest CURRENT failure, not the fixed one" "main ralph/fix-ci-5" "$(cat "$CFR_CAP" 2>/dev/null)"
+unset -f gh cfr_ids
+
 echo "== _triage_parse_alerts: dependabot / code-scanning / secret-scanning =="
 dep='[{"state":"open","security_advisory":{"severity":"high","summary":"RCE in foo"},"dependency":{"package":{"name":"foo"}},"html_url":"https://x/d1"},{"state":"dismissed","security_advisory":{"severity":"low","summary":"old"},"dependency":{"package":{"name":"bar"}},"html_url":"https://x/d2"}]'
 dout=$(printf '%s' "$dep" | _triage_parse_alerts "o/r" dependabot)
@@ -394,6 +440,28 @@ PROMPT_CAPTURE="$TMP/wf-prompt.txt"
 grep -q 'at .github/workflows/security.yml:24' "$PROMPT_CAPTURE" && ok "workflow-backed prompt uses resolved workflow path" || bad "resolved workflow path missing from prompt: $(cat "$PROMPT_CAPTURE")"
 grep -q 'Original alert path: security.yml:24' "$PROMPT_CAPTURE" && ok "workflow-backed prompt preserves original alert path" || bad "original alert path missing from prompt: $(cat "$PROMPT_CAPTURE")"
 grep -q 'source-only autofix mode' "$PROMPT_CAPTURE" && ok "workflow-backed prompt names source-only policy" || bad "source-only policy missing from prompt: $(cat "$PROMPT_CAPTURE")"
+# Workflow autofix mode ON: the prompt must point the agent AT the workflow file. Before this, it
+# still said "source-only" and "Do NOT change ... CI/workflow files", so the run always ended empty.
+PROMPT_CAPTURE_ON="$TMP/wf-prompt-on.txt"
+(
+    gh() { case "$*" in repo\ view*) echo "main" ;; api\ repos/o/r/code-scanning/alerts/9*) printf '%s\n' "$WF_ALERT_JSON" ;; pr\ list*) printf '[]\n' ;; *) echo "unexpected gh args: $*" >&2; return 9 ;; esac; }
+    _triage_apply_fix() { printf '%s' "$4" > "$PROMPT_CAPTURE_ON"; return 0; }
+    RALPH_TRIAGE_ALLOW_WORKFLOW=1 triage_autofix_security "o/r" 0 9 >/dev/null 2>&1
+)
+grep -q 'MINIMAL edit to .github/workflows/security.yml and no other file' "$PROMPT_CAPTURE_ON" && ok "workflow mode: security prompt scopes the fix to the workflow file" || bad "workflow-scoped instruction missing: $(cat "$PROMPT_CAPTURE_ON")"
+grep -q 'source-only autofix mode' "$PROMPT_CAPTURE_ON" && bad "workflow mode: prompt still claims source-only: $(cat "$PROMPT_CAPTURE_ON")" || ok "workflow mode: prompt drops the source-only claim"
+grep -q 'CI/workflow files' "$PROMPT_CAPTURE_ON" && bad "workflow mode: prompt still forbids workflow edits: $(cat "$PROMPT_CAPTURE_ON")" || ok "workflow mode: prompt no longer forbids the workflow edit"
+grep -q 'Never widen permissions, add or expose secrets' "$PROMPT_CAPTURE_ON" && ok "workflow mode: hard limits kept (permissions, secrets)" || bad "workflow mode: hard limits missing: $(cat "$PROMPT_CAPTURE_ON")"
+grep -q 'never invent a SHA' "$PROMPT_CAPTURE_ON" && ok "workflow mode: SHA pins must be resolved, not invented" || bad "workflow mode: SHA guidance missing"
+grep -q 'Do NOT change dependency versions or lockfiles' "$PROMPT_CAPTURE_ON" && ok "workflow mode: dependency prohibition retained" || bad "workflow mode: dependency prohibition missing"
+SRC_ALERT_JSON='{"number":8,"tool":{"name":"CodeQL"},"rule":{"id":"js/sql-injection","security_severity_level":"high"},"most_recent_instance":{"analysis_key":"codeql","location":{"path":"src/db.js","start_line":3}}}'
+PROMPT_CAPTURE_SRC="$TMP/src-prompt-on.txt"
+(
+    gh() { case "$*" in repo\ view*) echo "main" ;; api\ repos/o/r/code-scanning/alerts/8*) printf '%s\n' "$SRC_ALERT_JSON" ;; pr\ list*) printf '[]\n' ;; *) echo "unexpected gh args: $*" >&2; return 9 ;; esac; }
+    _triage_apply_fix() { printf '%s' "$4" > "$PROMPT_CAPTURE_SRC"; return 0; }
+    RALPH_TRIAGE_ALLOW_WORKFLOW=1 triage_autofix_security "o/r" 0 8 >/dev/null 2>&1
+)
+grep -q 'MINIMAL source-code change at that location. Do NOT change dependency versions, lockfiles, or CI/workflow files.' "$PROMPT_CAPTURE_SRC" && ok "workflow mode: a SOURCE alert is still fixed in source only" || bad "source alert lost its source-only scope: $(cat "$PROMPT_CAPTURE_SRC")"
 [[ ! -s "$GITLOG3" ]] && ok "workflow-backed dry-run still invoked git ZERO times" || bad "workflow-backed dry-run touched git: $(cat "$GITLOG3")"
 unset -f git
 
@@ -542,6 +610,41 @@ grep -q 'filter_context: workflow:.github/workflows/security.yml' "$WF_DIAG_PATH
 grep -q '^ M .github/workflows/security.yml' "$WF_DIAG_PATH/status-before-source-filter.txt" && ok "workflow diagnostic records stripped workflow diff" || bad "workflow pre-filter status missing: $(cat "$WF_DIAG_PATH/status-before-source-filter.txt" 2>/dev/null)"
 jq -e '.outcome=="no_source_change" and .filter_context=="workflow:.github/workflows/security.yml" and .status_before_source_filter_count==1 and .status_after_source_filter_count==0' "$WF_DIAG_PATH/outcome.json" >/dev/null     && ok "workflow no-change outcome.json records filter context and counts" || bad "workflow outcome.json invalid: $(cat "$WF_DIAG_PATH/outcome.json" 2>/dev/null)"
 jq -e '.kind=="autofix_provider_summary" and .operator_action=="inspect_source_only_policy" and .filter_context=="workflow:.github/workflows/security.yml" and .transcript.output_tail[] == "Pinned workflow action."' "$WF_DIAG_PATH/summary.json" >/dev/null     && ok "workflow no-change summary.json records source-only guidance" || bad "workflow summary.json invalid: $(cat "$WF_DIAG_PATH/summary.json" 2>/dev/null)"
+unset -f gh run_ai_tool 2>/dev/null || true
+
+# Same alert and the same workflow-only edit, with workflow autofix mode ON: the edit must survive
+# the filter and reach a PR that carries the workflow warning.
+GHLOG_WF_ON="$TMP/ghcalls-wf-on"; : > "$GHLOG_WF_ON"
+WF_ON_OUT="$TMP/wf-on.out"
+(
+    set -u
+    TOOL=opencode AI_RETRY_ATTEMPTS=1 RALPH_AUTOFIX_DIAG_DIR="$TMP/wf-on-diags"
+    RALPH_TRIAGE_ALLOW_WORKFLOW=1; export RALPH_TRIAGE_ALLOW_WORKFLOW
+    gh() {
+        echo "gh $*" >> "$GHLOG_WF_ON"
+        case "$*" in
+            repo\ view*) printf 'main\n' ;;
+            api\ repos/o/r/code-scanning/alerts/9*) printf '%s\n' "$WF_ALERT_JSON" ;;
+            api\ repos/o/r/branches/*) printf 'main\n' ;;
+            repo\ clone*) command git clone -q --branch main "$WF_REMOTE" "$4" ;;
+            pr\ list*) printf '[]\n' ;;
+            pr\ create*) printf 'https://github.com/o/r/pull/1\n' ;;
+            *) echo "unexpected gh args: $*" >&2; return 9 ;;
+        esac
+    }
+    run_ai_tool() {
+        printf 'pinning workflow action only\n' > "$4"
+        sed -i 's/actions\/checkout@v4/actions\/checkout@0123456789abcdef0123456789abcdef01234567/' .github/workflows/security.yml
+        printf 'Pinned workflow action.\n' > "$5"
+        return 0
+    }
+    triage_autofix_security "o/r" 1 9
+) >"$WF_ON_OUT" 2>&1
+grep -q 'pr create' "$GHLOG_WF_ON" && ok "workflow mode: a workflow-only security fix opens a PR" || bad "workflow mode: no PR opened: $(tail -n 20 "$WF_ON_OUT")"
+# The body is multi-line, so read the log from the `pr create` call to the end.
+sed -n '/^gh pr create /,$p' "$GHLOG_WF_ON" | grep -q 'This PR edits `.github/workflows/`' && ok "workflow mode: the PR body carries the workflow warning" || bad "workflow warning missing from PR body: $(sed -n '/^gh pr create /,$p' "$GHLOG_WF_ON")"
+git --git-dir="$WF_REMOTE" log --oneline ralph/fix-sec-9 -1 >/dev/null 2>&1 && ok "workflow mode: fix branch pushed (ralph/fix-sec-9)" || bad "fix branch not pushed: $(git --git-dir="$WF_REMOTE" branch -a 2>&1)"
+git --git-dir="$WF_REMOTE" show ralph/fix-sec-9:.github/workflows/security.yml 2>/dev/null | grep -q 'checkout@0123456789abcdef0123456789abcdef01234567' && ok "workflow mode: pushed branch contains the pinned action" || bad "pinned action missing from pushed branch"
 unset -f gh run_ai_tool 2>/dev/null || true
 
 
@@ -1034,6 +1137,15 @@ printf 'name: pwned\n' > "$SELF/.github/workflows/ci.yml"
 printf 'name: backdoor\n' > "$SELF/.github/workflows/evil.yml"
 RALPH_TRIAGE_ALLOW_WORKFLOW=1 _triage_strip_self_control_surface "$SELF" "o/ralph" >/dev/null 2>&1
 eq "self-repo: workflow edits discarded even in workflow mode" "" \
+   "$(git -C "$SELF" status --porcelain 2>/dev/null | awk '{print $2}' | sort | paste -sd'|' -)"
+# native/ is compiled into a binary the operator runs (scripts/build-agent-client), so an agent
+# edit to it — or a new file planted in it — is a control-surface change too.
+mkdir -p "$SELF/native"; printf 'int main(void){return 0;}\n' > "$SELF/native/ralph_fast.c"
+git -C "$SELF" add -A >/dev/null 2>&1; git -C "$SELF" commit -qm native >/dev/null 2>&1
+printf 'int main(void){return 1;}\n' > "$SELF/native/ralph_fast.c"
+printf 'int evil(void){return 0;}\n' > "$SELF/native/evil.c"
+_triage_strip_self_control_surface "$SELF" "o/ralph" >/dev/null 2>&1
+eq "self-repo: native/ edits and planted files discarded" "" \
    "$(git -C "$SELF" status --porcelain 2>/dev/null | awk '{print $2}' | sort | paste -sd'|' -)"
 
 echo "== _triage_remote_branch_exists: stale-finding pre-check =="

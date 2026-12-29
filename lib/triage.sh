@@ -89,12 +89,14 @@ _triage_strip_self_control_surface() {
     # definitions on a TARGET repo, but Ralph's own workflows are part of the surface that decides
     # what Ralph does, so they stay off-limits even when that mode is on.
     ( cd "$work" || exit 0
-      for p in ralph.sh lib scripts tests install.sh benchmark.sh benchmark_analyzer.py .ralphrc ralph.json ralph.targets .github; do
+      # native/ holds C source that `scripts/build-agent-client` compiles into a binary the
+      # operator runs, so an agent edit there is as much a control-surface change as one in lib/.
+      for p in ralph.sh lib native scripts tests install.sh benchmark.sh benchmark_analyzer.py .ralphrc ralph.json ralph.targets .github; do
           git checkout -- "$p" 2>/dev/null || true
       done
-      git clean -fd -- lib scripts tests install.sh benchmark.sh benchmark_analyzer.py .github 2>/dev/null || true
+      git clean -fd -- lib native scripts tests install.sh benchmark.sh benchmark_analyzer.py .github 2>/dev/null || true
     ) || true
-    log_warning "[$repo] target looks like the Ralph harness — discarded changes to its own control surface (lib/, ralph.sh, scripts/, tests/, install.sh, benchmark*, .github/, config/allowlist)."
+    log_warning "[$repo] target looks like the Ralph harness — discarded changes to its own control surface (lib/, native/, ralph.sh, scripts/, tests/, install.sh, benchmark*, .github/, config/allowlist)."
 }
 
 # Load the explicit repo allowlist (owner/repo per line). RALPH_TARGETS (comma/space/newline
@@ -196,11 +198,54 @@ _triage_default_branch() {
     printf '%s' "$out"
 }
 
+# Failed runs that are still the CURRENT state of their workflow on their branch, newest first, as
+# a JSON array (at most LIMIT entries). `gh run list --status failure` is history: it returns a
+# failure that a later green run on the same workflow+branch already fixed, and failures on
+# branches that have since been deleted (a merged PR, a closed Dependabot bump). Reporting those is
+# noise and aiming an autofix at them is wasted work. So read a window of recent runs of every
+# conclusion, keep the newest DECISIVE run (success or failure) per workflow+branch, report it only
+# if it failed, then drop runs whose branch no longer exists. The branch check fails OPEN: if the
+# branch list can't be read (or comes back empty), every candidate is kept.
+# CONTEXT selects the GitHub-error contract: "scan" (default) degrades a hard error to no findings,
+# "autofix" returns it so the caller can report it. Both return 75 on a transient failure.
+_triage_current_failed_runs() {
+    local repo="$1" limit="${2:-5}" context="${3:-scan}" window="${RALPH_TRIAGE_CI_WINDOW:-100}"
+    local rc=0 runs branches fields="databaseId,name,workflowName,headBranch,url,status,conclusion,createdAt"
+    [[ "$window" =~ ^[0-9]+$ && "$window" -gt 0 ]] || window=100
+    [[ "$limit" =~ ^[0-9]+$ ]] || limit=5
+    if [[ "$context" == "autofix" ]]; then
+        runs=$(_triage_gh_or_transient "listing failing CI runs" "$repo" gh run list --repo "$repo" --limit "$window" --json "$fields") || rc=$?
+    else
+        runs=$(_triage_gh_json_or_incomplete "workflow runs" "$repo" "[]" gh run list --repo "$repo" --limit "$window" --json "$fields") || rc=$?
+    fi
+    if [[ "$rc" -ne 0 ]]; then printf '%s' "$runs"; return "$rc"; fi
+    # gh lists newest first; ._i keeps that order as the tiebreak. A missing status/conclusion is
+    # read as a completed failure, which is what `--status failure` output used to mean.
+    runs=$(printf '%s' "$runs" | jq -c '
+        if type == "array" then . else [] end
+        | to_entries | map(.value + {_i: .key})
+        | map(select((.status // "completed") == "completed"
+                     and ((.conclusion // "failure") | IN("success", "failure"))))
+        | group_by([(.workflowName // .name // ""), (.headBranch // "")])
+        | map(min_by(._i))
+        | map(select((.conclusion // "failure") == "failure"))
+        | sort_by(._i) | map(del(._i))' 2>/dev/null) || runs='[]'
+    [[ -n "$runs" ]] || runs='[]'
+    if [[ "$(printf '%s' "$runs" | jq 'length' 2>/dev/null || echo 0)" -gt 0 ]]; then
+        if branches=$(gh api "repos/$repo/branches?per_page=100" --paginate --jq '.[].name' 2>/dev/null) && [[ -n "$branches" ]]; then
+            runs=$(printf '%s' "$runs" | jq -c --arg b "$branches" '
+                ($b | split("\n") | map(select(length > 0))) as $names
+                | map(select((.headBranch // "") as $h | $h == "" or ($names | any(. == $h))))' 2>/dev/null) || true
+        fi
+    fi
+    printf '%s' "$runs" | jq -c --argjson n "$limit" '.[:$n]' 2>/dev/null || printf '[]'
+}
+
 # Read-only scan of ONE repo: failing CI + the three security-alert feeds. Each gh call is
 # guarded — a missing scope, disabled feature, or unknown repo just yields no findings.
 triage_scan_repo() {
     local repo="$1" ci_limit="${RALPH_TRIAGE_CI_LIMIT:-5}" rc=0 out
-    out=$(_triage_gh_json_or_incomplete "workflow runs" "$repo" "[]"         gh run list --repo "$repo" --status failure --limit "$ci_limit" --json name,headBranch,url) || rc=$?
+    out=$(_triage_current_failed_runs "$repo" "$ci_limit") || rc=$?
     printf '%s' "$out" | _triage_parse_runs "$repo"
     [[ "$rc" -ne 0 ]] && return "$rc"
 
@@ -712,6 +757,16 @@ _triage_workflow_prompt_clause() {
     fi
 }
 
+# Scope sentence for a code-scanning alert that lives IN a workflow file (zizmor/actionlint/CodeQL
+# actions rules), used only when workflow autofix mode is on. The general clause above forbids
+# touching `permissions:` and swapping actions, which would forbid the actual fixes here (narrowing
+# permissions, pinning an action to a SHA), so this names the allowed moves and keeps the hard
+# limits: never widen, never add secrets, never change who or what triggers the job.
+_triage_security_workflow_clause() {
+    local workflow_path="$1"
+    printf 'Fix the alert with a MINIMAL edit to %s and no other file. Typical fixes: for template injection, pass the ${{ }} value through an env: entry and use it as a quoted shell variable; for an unpinned action, pin the SAME action to its full 40-character commit SHA with the original tag as a trailing comment, resolving the SHA with `git ls-remote https://github.com/OWNER/REPO refs/tags/TAG` (never invent a SHA; if you cannot resolve it, leave that line unchanged); for persisted checkout credentials, add `persist-credentials: false` to that checkout step; for excessive permissions, NARROW `permissions:` to what the job uses. Never widen permissions, add or expose secrets, change triggers or `if:` actor conditions, or replace an action with a different one. Do NOT change dependency versions or lockfiles.' "$workflow_path"
+}
+
 # Git author identity for Ralph's automated commits. Configurable via RALPH_BOT_NAME /
 # RALPH_BOT_EMAIL so an operator can point it at a dedicated bot account they actually control
 # (e.g. an org machine user). The DEFAULT must never be a real third-party account: the email
@@ -984,7 +1039,9 @@ triage_autofix_ci() {
         base_branch=$(printf '%s' "$run_json" | jq -r '.headBranch // empty' 2>/dev/null || true)
         [[ -z "$run_url" ]] && { log_error "[$repo] run $run_id not found or could not be retrieved."; return 1; }
     else
-        run_json=$(_triage_gh_or_transient "listing failing CI runs" "$repo" gh run list --repo "$repo" --status failure --limit 1 --json databaseId,url,headBranch) || run_rc=$?
+        # Only a failure that is still current — not one a later green run fixed, nor one on a
+        # deleted branch — is worth a model run and a PR.
+        run_json=$(_triage_current_failed_runs "$repo" 1 autofix) || run_rc=$?
         if [[ "$run_rc" -eq 75 ]]; then return 0; elif [[ "$run_rc" -ne 0 ]]; then log_error "[$repo] failed to list failing CI runs: $run_json"; return 1; fi
         run_id=$(printf '%s' "$run_json" | jq -r 'arrays[0].databaseId // empty' 2>/dev/null || true)
         run_url=$(printf '%s' "$run_json" | jq -r 'arrays[0].url // ""' 2>/dev/null || true)
@@ -1052,16 +1109,26 @@ triage_autofix_security() {
     workflow_context=$(_triage_alert_workflow_context "$alert_json" "$path" 2>/dev/null || true)
     prompt_path="$path"
     workflow_note=""
+    local scope_clause='Fix the vulnerability with a MINIMAL source-code change at that location. Do NOT change dependency versions, lockfiles, or CI/workflow files.'
     if [[ -n "$workflow_context" ]]; then
         workflow_path="${workflow_context#workflow:}"
         prompt_path="$workflow_path"
-        workflow_note=$(printf '\nResolved workflow-backed alert path: %s. Ralph is running in source-only autofix mode, so workflow/CI file edits are discarded unless workflow autofix mode is explicitly enabled.' "$workflow_path")
-        log_warning "[$repo] code-scanning alert #$number appears workflow-backed ($workflow_path); source-only autofix will not open workflow-only PRs."
+        if _triage_workflow_fix_enabled; then
+            # The alert lives in the workflow itself, so that file is the only place the fix can go.
+            # The scope sentence MUST say so: the source-only sentence would tell the agent to leave
+            # the one file it has to change, and the run would end as a no-change diagnostic.
+            workflow_note=$(printf '\nResolved workflow-backed alert path: %s. Workflow autofix mode is enabled, so the fix belongs in that workflow file.' "$workflow_path")
+            scope_clause=$(_triage_security_workflow_clause "$workflow_path")
+            log_info "[$repo] code-scanning alert #$number is workflow-backed ($workflow_path); workflow autofix mode is on."
+        else
+            workflow_note=$(printf '\nResolved workflow-backed alert path: %s. Ralph is running in source-only autofix mode, so workflow/CI file edits are discarded unless workflow autofix mode is explicitly enabled.' "$workflow_path")
+            log_warning "[$repo] code-scanning alert #$number appears workflow-backed ($workflow_path); source-only autofix will not open workflow-only PRs."
+        fi
     fi
     # Alert description/guidance is tool-authored text — fence it before it enters the prompt.
     desc=$(_triage_sanitize_untrusted "scan-description" "$desc")
     help=$(_triage_sanitize_untrusted "scan-guidance" "$help")
-    prompt=$(printf 'GitHub code scanning flagged a %s-severity issue (%s) in %s at %s:%s.\nOriginal alert path: %s:%s.%s\n\nDescription: %s\n\nGuidance: %s\n\nFix the vulnerability with a MINIMAL source-code change at that location. Do NOT change dependency versions, lockfiles, or CI/workflow files.' "$sev" "$rule" "$repo" "$prompt_path" "$line" "$path" "$line" "$workflow_note" "$desc" "$help")
+    prompt=$(printf 'GitHub code scanning flagged a %s-severity issue (%s) in %s at %s:%s.\nOriginal alert path: %s:%s.%s\n\nDescription: %s\n\nGuidance: %s\n\n%s' "$sev" "$rule" "$repo" "$prompt_path" "$line" "$path" "$line" "$workflow_note" "$desc" "$help" "$scope_clause")
     _triage_apply_fix "$repo" "$default_branch" "$branch" "$prompt" \
         "fix(security): $rule ($sev) in $path" \
         "Automated remediation of code-scanning alert #$number ($rule, $sev) at \`$path:$line\` by \`ralph triage --fix-security\`.
