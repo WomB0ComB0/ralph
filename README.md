@@ -11,7 +11,8 @@ Use Ralph when you want an agent to keep working from a persistent plan instead 
 
 ## What Ralph Does
 
-- Runs an iterative agent loop through tools such as `opencode`, `claude`, `amp`, `agy`, `codex`, `jules`, `jules-cli`, and GitHub Copilot.
+- Runs an iterative agent loop through tools such as `opencode`, `claude`, `amp`, `agy`, `codex`, and GitHub Copilot.
+- Queues [background coding tasks](docs/TASKS.md) for a local Ollama patch or a GitHub Copilot cloud PR.
 - Grounds each iteration in project instructions, Beads task state, run artifacts, git context, and optional extra context files.
 - Detects lazy/no-op iterations and repeated loop signatures, then injects corrective prompts.
 - Stores recurring problems as signals and promotes proven fixes into guarded skills.
@@ -68,7 +69,7 @@ No Beads installed? Ralph still runs — it just works from the instructions fil
 **3. Run the loop.**
 
 ```bash
-ralph --tool opencode        # or claude / codex / agy / jules / ...
+ralph --tool opencode        # or claude / codex / agy / ...
 ```
 
 Each iteration grounds the agent in the instructions file, the ready Beads tasks, `git diff`, and prior signals/memory; runs the tool; then validates. A productive iteration logs `Files modified - agent is making progress`; a no-op or a repeated loop signature triggers a corrective prompt instead of silently burning iterations.
@@ -128,7 +129,7 @@ Ralph revolves around a few durable files and stores:
 | `.ralph/runs/<run-id>/steps/iter-N/provider-summary.json` | Redacted per-iteration provider summary with outcome, operator action, transcript signals, evidence filenames, and verification/change status. |
 | `.ralph/runs/<run-id>/process-cleanup.json` | Bounded, sanitized, allowlisted provider/live-smoke cleanup latency and escalation evidence. |
 | `.ralph/runs/<run-id>/autofix/` | No-change/autofix-failure evidence: diagnostic text, structured outcome, redacted provider summary, local tool log/output path, and source-filter status. |
-| `.ralph/runs/<run-id>/providers/` | Provider state such as normalized opencode JSON events or Jules session metadata. |
+| `.ralph/runs/<run-id>/providers/` | Provider state such as normalized opencode JSON events or historical Jules session metadata. |
 | `.ralph/artifacts/verification.json` | Ralph-owned evidence for declared verification commands, exit codes, timeouts, and output tails. |
 | `.ralph/artifacts/live-smoke.json` | Opt-in live app smoke evidence: command, port, probes, diagnostics, and server log tail. |
 | `.ralph/artifacts/signals/` | Deduplicated recurring problems. |
@@ -200,8 +201,6 @@ Each cycle injects both signals in seeded random order, resumes from the prior c
 ./ralph.sh                         # default tool
 ./ralph.sh --tool opencode         # choose a tool
 ./ralph.sh --tool codex            # OpenAI Codex via `codex exec`
-./ralph.sh --tool jules            # Jules REST remote executor; requires JULES_API_KEY and a connected source
-./ralph.sh --tool jules-cli        # Jules CLI remote executor; uses existing `jules login` OAuth state
 ./ralph.sh --model "provider/id"   # pin a model
 ./ralph.sh --max-iterations 20     # change loop limit
 ./ralph.sh --resume                # resume from checkpoint
@@ -224,9 +223,26 @@ Supported AI tools:
 | `amp` | Anthropic MCP workflow. |
 | `agy` | Google Antigravity CLI. |
 | `codex` | OpenAI Codex CLI, executed in sandboxed mode. |
-| `jules` | Asynchronous Jules REST executor. PR mode creates/records a remote PR; patch mode applies returned diffs locally. |
-| `jules-cli` | Asynchronous Jules CLI executor. Uses the authenticated local `jules` CLI, persists the remote session ID, and pulls/applies completed results. |
 | `copilot` | Available through the Copilot subcommands below. |
+
+### Background coding tasks
+
+Replacing Jules? See the [migration and worker guide](docs/TASKS.md).
+Inspect a local export with `ralph tasks inventory "$HOME/jules-export"`. Use
+`--tool codex` or another installed coding executor for synchronous work.
+For asynchronous work, queue a request from the target Git checkout.
+
+```bash
+printf '%s\n' 'Clarify the opening paragraph.' |
+  ralph tasks submit --provider ollama --model qwen2.5-coder:7b --file README.md
+ralph tasks worker --provider ollama --once
+ralph tasks list
+```
+
+The worker uses your installed local model and leaves the checkout alone.
+For GitHub-hosted PRs select `--provider copilot` at submission and explicitly
+authorize the send with `ralph tasks run ID --apply`. This requires Copilot
+cloud agent access. No provider or credential is carried over from Jules.
 
 ### Adaptive harness
 
@@ -608,7 +624,7 @@ Common environment variables:
 
 | Variable | Purpose |
 |----------|---------|
-| `TOOL` | AI tool: `opencode`, `claude`, `amp`, `agy`, `codex`, `ollama`, `ollama-agent`, `jules`, or `jules-cli`. |
+| `TOOL` | AI tool: `opencode`, `claude`, `amp`, `agy`, `codex`, `ollama`, or `ollama-agent`. |
 | `RALPH_ROLE` | Routing role: `planner`, `engineer`, `tester`, or `thinker`. |
 | `AGENTS_FILE` | Explicit instruction file override. |
 | `SELECTED_MODEL` | Specific model to pin. |
@@ -663,15 +679,6 @@ Common environment variables:
 | `BIND_ADDR` / `SYNAPSE_BIND_ADDR` | Synapse bind address for operator checks. Non-loopback binds require verified JWT config. |
 | `AUTH_JWT_SECRET` / `AUTH_JWT_PUBLIC_KEY` / `AUTH_JWKS_URL` | Synapse JWT verification configuration; required before exposing Synapse beyond loopback. |
 | `SYNAPSE_GROUND_TOPK` / `SYNAPSE_GROUND_PROMPT_CHARS` | Bound in-loop Synapse retrieval result count and prompt-instruction excerpt size. |
-| `JULES_API_KEY` | Jules REST API key, required for `TOOL=jules`; keep it in the environment or a secret store. Passed to curl on a file descriptor, never on the command line. |
-| `RALPH_JULES_CLI_REPO` | Optional `owner/repo` override for `TOOL=jules-cli`; otherwise Ralph derives the GitHub repo from `origin`. |
-| `RALPH_JULES_CLI_MODE` | `apply` (default) runs `jules remote pull --apply`; `pull` records completed output without applying it. |
-| `RALPH_JULES_SOURCE` | Jules source resource such as `sources/github-owner-repo`; if unset, Ralph tries to match the GitHub `origin` against connected Jules sources. |
-| `RALPH_JULES_MODE` | Jules completion mode: `pr` (default, records remote PR output) or `patch` (applies returned `changeSet.gitPatch` locally). |
-| `RALPH_JULES_STARTING_BRANCH` | Branch Jules should start from; defaults to the current Git branch, then `main`. |
-| `RALPH_JULES_PREFLIGHT_BRANCH` | Set to `0` to disable the GitHub branch preflight before creating a Jules REST session; confirmed missing branches fail before session creation. |
-| `RALPH_JULES_POLL_INTERVAL` / `RALPH_JULES_TIMEOUT` | Poll cadence and max wait for a Jules session, defaults `15` seconds and `7200` seconds. |
-| `RALPH_JULES_REQUIRE_PLAN_APPROVAL` | Set to `1` when Jules plans should wait for explicit approval. |
 | `RALPH_TARGETS` | Comma-separated GitHub triage allowlist. |
 | `RALPH_TRIAGE_CONCURRENCY` | Repos triaged in parallel per run (default `1` = sequential). Higher values fan out across the allowlist and flush each repo's output in order; for `--apply`/autofix modes this means concurrent clones + agent runs, so raise it knowingly. |
 | `RALPH_TRIAGE_WORKDIR` | Parent directory for autofix clone workspaces. Defaults to `$XDG_CACHE_HOME/ralph/work` (else `~/.cache/ralph/work`) — a **disk-backed** location, since clone + agent builds (`npm install`, `tsc`, `cargo`) are disk-heavy and a full RAM-backed `/tmp` (tmpfs) makes checkouts fail with ENOSPC. Falls back to the system temp dir if the base can't be created. |

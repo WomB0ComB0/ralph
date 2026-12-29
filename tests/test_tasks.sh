@@ -53,6 +53,10 @@ if args[:2]==['agent-task','create']:
     task=sys.stdin.read()
     assert 'TASK_BODY' in task and 'DIRTY' not in task and 'print(1)' not in task
     with (home/'sent').open('a') as f: f.write('1\n')
+    if mode=='interrupt':
+        (home/'accepted').touch()
+        time.sleep(.8)
+        sys.exit()
     if mode=='failed':
         print('TASK_BODY never-pass-github',file=sys.stderr)
         sys.exit(1)
@@ -104,6 +108,24 @@ def call(*args, fail=False, raw=False):
 local=['submit','--provider','ollama','--model','coder','--file','main.py']
 remote=['submit','--provider','copilot','--repo','acme/app','--base','main']
 mode('ok')
+export=home/'jules-export'
+session=export/'sessions/987654'
+session.mkdir(parents=True)
+repo=export/'repos/demo'
+repo.mkdir(parents=True)
+(export/'env-variables.json').write_text('never-pass-credentials')
+(export/'scheduled-tasks.json').write_text('TASK_BODY')
+(session/'patch-0.diff').write_text('TASK_BODY')
+(session/'patch-1.diff').symlink_to(export/'env-variables.json')
+(repo/'setup.sh').write_text('touch EXECUTED')
+(repo/'memories.json').write_text('TASK_BODY')
+(export/'sessions/123').symlink_to(repo)
+inventory=call('inventory',str(export))
+check(inventory['patches']==1 and inventory['sessions']==1 and inventory['setup_scripts']==1
+      and inventory['session_ids_with_patches']==['987654'] and inventory['has_schedules'],'metadata only')
+check(not (Path(os.environ['XDG_STATE_HOME'])/'ralph/tasks').exists(),'inventory has no state')
+(home/'linked').symlink_to(export)
+call('inventory',str(home/'linked'),fail=True)
 call(*local,'--file','../outside',fail=True)
 call(*local,'--file','linked',fail=True)
 call(*local,'--file','.ralphrc',fail=True)
@@ -174,6 +196,19 @@ for idx,m in enumerate(('failed','ambiguous','bad-url','pr-only'),2):
     mode('ok')
     check(call('check',r['id'],'--session',sid)['state']=='pr_open','adopt after review')
 check((home/'sent').read_text()=='1\n'*5,'one create attempt per remote task')
+mode('interrupt')
+interrupted=call(*remote,'--key','interrupt')
+proc=subprocess.Popen([os.environ['RALPH'],'tasks','run',interrupted['id'],'--apply'],stdout=subprocess.PIPE)
+for i in range(200):
+    if (home/'accepted').exists(): break
+    time.sleep(.01)
+check((home/'accepted').exists(),'remote create in flight')
+proc.kill()
+proc.wait(5)
+mode('ok')
+check(call('worker','--provider','copilot','--once','--apply')['state']=='idle','lost claim not retried')
+check(call('status',interrupted['id'])['state']=='uncertain','unclean shutdown recorded')
+check((home/'sent').read_text()=='1\n'*6,'no duplicate send after crash')
 x=call(*remote,'--key','cancel')
 check(call('cancel',x['id'])['state']=='cancelled','cancel before dispatch')
 call('run',x['id'],'--apply',fail=True)

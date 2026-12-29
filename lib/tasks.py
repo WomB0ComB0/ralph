@@ -227,6 +227,8 @@ class Parser(argparse.ArgumentParser):
 def main():
     parser = Parser(prog="ralph tasks", description="Checkout-scoped coding queue. See docs/TASKS.md.")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("inventory", help="count files in a local Jules export without reading them").add_argument(
+        "directory", type=Path, help="canonical absolute export directory")
     create = commands.add_parser("submit", help="queue a task from stdin without starting a provider")
     create.add_argument("--key", help="optional stable ticket or schedule instance")
     create.add_argument("--repo", help="GitHub OWNER/REPO matching origin")
@@ -256,6 +258,10 @@ def main():
     flags = [s.partition("=")[0] for s in sys.argv[1:] if s.startswith("--") and s.partition("=")[0] != "--file"]
     require(len(flags) == len(set(flags)), "duplicate option")
     os.umask(0o077)
+    if args.command == "inventory":
+        from task_inventory import inventory
+        print(encode(inventory(args.directory)))
+        return
     scope = providers.root()
     with closing(connect(scope)) as db:
         result = handle(db, args, scope)
