@@ -171,28 +171,41 @@ def dispatch(db, args):
 
 
 def check(db, args):
-    with worker_lock(db):
-        row = get(db, args.id)
-        require(row["provider"] == "copilot" and row["state"] not in ("queued", "cancelled"),
-                "only dispatched cloud tasks can be checked")
-        require(not args.session or (row["state"] == "uncertain" and not row["session"]),
-                "cannot replace a session")
-        # Manual association is only for a missing create receipt. No create on this path.
-        if args.session:
-            require(not db.execute("SELECT 1 FROM tasks WHERE lower(session)=lower(?)",
-                                   (args.session,)).fetchone(), "session is already bound")
-        data = providers.inspect_session(json.loads(row["spec"]), args.session or row["session"],
-                                         row["pr"], adopting=bool(args.session))
-        db.execute("""UPDATE tasks SET session=:session,pr=:pr,state=:state,head=:head,
-                      updated=strftime('%s','now') WHERE id=:id""", dict(data, id=args.id))
-        return receipt(get(db, args.id))
+    row = get(db, args.id)
+    if row["state"] == "dispatching":
+        # Only a worker that has acquired the lock can recover a lost claim.
+        with worker_lock(db):
+            row = get(db, args.id)
+    require(row["provider"] == "copilot" and row["state"] not in ("queued", "cancelled"),
+            "only dispatched cloud tasks can be checked")
+    require(not args.session or (row["state"] == "uncertain" and not row["session"]),
+            "cannot replace a session")
+    # Manual association is only for a missing create receipt. No create on this path.
+    if args.session:
+        require(not db.execute("SELECT 1 FROM tasks WHERE lower(session)=lower(?)",
+                               (args.session,)).fetchone(), "session is already bound")
+    data = providers.inspect_session(json.loads(row["spec"]), args.session or row["session"],
+                                     row["pr"], adopting=bool(args.session))
+    # Poll outside the dispatch lock. A concurrent check or adoption must
+    # never be overwritten by a stale response, including a NULL session.
+    changed = db.execute("""UPDATE tasks SET session=:session,pr=:pr,state=:state,head=:head,
+                          updated=strftime('%s','now') WHERE id=:id AND state=:old_state
+                          AND session IS :old_session AND pr IS :old_pr AND head IS :old_head
+                          AND fingerprint=:fingerprint AND created=:created""",
+                         dict(data, id=args.id, old_state=row["state"], old_session=row["session"],
+                              old_pr=row["pr"], old_head=row["head"], fingerprint=row["fingerprint"],
+                              created=row["created"]))
+    require(changed.rowcount == 1, "task changed while checking, refresh its status")
+    return receipt(get(db, args.id))
 
 
 def handle(db, args, scope):
     if args.command == "submit":
         return submit(db, args, scope)
     if args.command == "list":
-        return [receipt(r) for r in db.execute("SELECT * FROM tasks ORDER BY rowid DESC")]
+        rows = db.execute("""SELECT id,provider,state,created,updated,pr,session,head,digest,spec
+                             FROM tasks ORDER BY rowid DESC""")
+        return [receipt(row) for row in rows]
     if args.command in ("run", "worker"):
         return dispatch(db, args)
     if args.command == "check":

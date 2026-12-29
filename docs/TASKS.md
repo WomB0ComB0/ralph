@@ -169,6 +169,8 @@ cancellation and keeps local patches until forgotten. Same-account processes
 can access these data. Use trusted executables, a private state home and local
 storage with working file locks.
 
-Only one worker owns a checkout at once. If killed, its next locked operation
+One dispatch worker owns each checkout. Checks of already submitted cloud
+tasks can proceed during a local draft. A stale response cannot overwrite a
+changed receipt. If a worker dies, the next locked operation
 marks abandoned local work failed and remote work uncertain. Ralph does not retry these requests. To repeat a failed local request after fixing setup, submit it under a
 new key. `ralph tasks` does not source `.ralphrc` or start the main loop.

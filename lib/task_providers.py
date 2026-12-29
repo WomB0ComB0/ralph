@@ -179,17 +179,36 @@ def inspect_session(spec, session, expected_pr, adopting=False):
 
 # Local mode. The model never gets a filesystem, command runner, or Git credentials.
 def snapshot(spec):
-    files = {}
-    total = 0
-    for path in spec["files"]:
-        entry = git("ls-tree", "-z", spec["commit"], "--", path)
-        require(re.fullmatch(r"100(?:644|755) blob [0-9a-f]{40,64}\t"+re.escape(path)+"\x00", entry),
+    # Check every requested path independently of the tree's output ordering.
+    paths = spec["files"]
+    tree = git("ls-tree", "-z", spec["commit"], "--", *paths)
+    entries = {}
+    for entry in tree.split("\0")[:-1]:
+        match = re.fullmatch(r"100(?:644|755) blob ([0-9a-f]{40}|[0-9a-f]{64})\t(.+)", entry)
+        require(match and match[2] in paths and match[2] not in entries,
                 "only regular tracked files at HEAD are accepted")
-        blob = entry.partition("\t")[0].split()[-1]
-        source = clean(git("cat-file", "blob", blob, limit=32768))
-        total += len(source.encode())
-        require(total <= 49152 and source.endswith("\n"), "select smaller LF-terminated text files")
-        files[path] = source
+        entries[match[2]] = match[1]
+    require(tree.endswith("\0") and len(entries) == len(paths), "missing file at HEAD")
+
+    # Batch by object ID, never path. Parse byte lengths before UTF-8 decoding.
+    ids = "".join(entries[path] + "\n" for path in paths).encode("ascii")
+    raw = invoke(["git", "-c", "core.fsmonitor=false", "cat-file", "--batch"],
+                 ids, cwd=Path.cwd(), limit=49152 + 96 * len(paths))
+    files = {}
+    pos = total = 0
+    for path in paths:
+        end = raw.find(b"\n", pos, pos + 96)
+        require(end >= 0, "missing snapshot header")
+        header = re.fullmatch(entries[path].encode() + rb" blob ([0-9]{1,5})", raw[pos:end])
+        require(header, "wrong snapshot object")
+        length = int(header[1])
+        total += length
+        pos = end + 1
+        require(0 < length <= 32768 and total <= 49152 and
+                raw[pos+length-1:pos+length+1] == b"\n\n", "select smaller LF-terminated text files")
+        files[path] = clean(raw[pos:pos+length].decode("utf-8"))
+        pos += length + 1
+    require(pos == len(raw), "unexpected snapshot data")
     return files
 
 

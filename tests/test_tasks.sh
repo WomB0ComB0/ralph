@@ -14,6 +14,8 @@ git config user.name test
 git remote add origin git@github.com:acme/app.git
 printf '%s\n' 'print(1)' '# aaa' > main.py
 echo 'print(2)' > second.py
+for n in {1..7}; do echo 'print("ok")' > "extra$n.py"; done
+printf 'print("é")\n' > extra7.py
 echo 'touch EXECUTED' > .ralphrc
 ln -s main.py linked
 git add .
@@ -149,6 +151,21 @@ for m in ('escape','wrong','nothing','syntax','cloud','overlap'):
     call('run',t['id'],fail=True)
     check(call('status',t['id'])['state']=='failed',m)
     call('diff',t['id'],fail=True)
+# Count Git commands for a maximum-sized snapshot. Git reads raw byte lengths.
+real_git=__import__('shutil').which('git')
+wrapper=home.parent/'bin/git'
+wrapper.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$HOME/git-calls"\nexec "'+real_git+'" "$@"\n')
+wrapper.chmod(0o700)
+extra=[arg for i in range(1,8) for arg in ('--file',f'extra{i}.py')]
+mode('ok')
+batch=call(*local,*extra)
+check(call('run',batch['id'])['state']=='patch_ready','multi-file unicode patch')
+git_calls=(home/'git-calls').read_text().splitlines()
+check(sum('ls-tree ' in x for x in git_calls)==2 and
+      sum('cat-file ' in x for x in git_calls)==2,'two snapshot processes per phase')
+wrapper.unlink()
+call(*local,'--file','absent.py',fail=True)
+call(*local,'--file','linked',fail=True)
 mode('slow')
 t=call(*local,'--key','concurrent')
 p=subprocess.Popen([os.environ['RALPH'],'tasks','run',t['id']],stdout=subprocess.PIPE)
@@ -172,7 +189,13 @@ check(call('run',r['id'],'--apply')['state']=='submitted','cloud submitted')
 check(call(*remote,'--key','ticket')['id']==r['id'],'dedup across runs')
 call('run',r['id'],'--apply',fail=True)
 mode('pending')
-check(call('check',r['id'])['state']=='in_progress','processing')
+# Emulate an unrelated local worker holding the dispatch lock.
+import fcntl
+database=next((Path(os.environ['XDG_STATE_HOME'])/'ralph/tasks').glob('*.sqlite3'))
+with database.open('rb') as busy:
+    fcntl.flock(busy,fcntl.LOCK_EX | fcntl.LOCK_NB)
+    check(call('check',r['id'])['state']=='in_progress','check while another task runs')
+    call('worker','--provider','ollama','--once',fail=True)
 for m in ('offline','mismatch','wrong-base','empty'):
     mode(m)
     call('check',r['id'],fail=True)
