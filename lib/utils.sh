@@ -1137,7 +1137,7 @@ ${_RALPH_COLOR_YELLOW}Options:${_RALPH_COLOR_NC}
     ${_RALPH_COLOR_GREEN}--init${_RALPH_COLOR_NC}                  Smart project initialization
     ${_RALPH_COLOR_GREEN}--setup${_RALPH_COLOR_NC}                 Install all required dependencies
     ${_RALPH_COLOR_GREEN}--test${_RALPH_COLOR_NC}                  Run internal test suite
-    ${_RALPH_COLOR_GREEN}--tool${_RALPH_COLOR_NC} TOOL             AI tool: opencode, claude, amp, agy (Antigravity), codex, ollama, ollama-agent, jules, or jules-cli (default: opencode)
+    ${_RALPH_COLOR_GREEN}--tool${_RALPH_COLOR_NC} TOOL             AI tool: opencode, claude, amp, agy (Antigravity), codex, ollama, or ollama-agent (default: opencode)
     ${_RALPH_COLOR_GREEN}--max-iterations${_RALPH_COLOR_NC} N      Maximum iterations (default: 10)
     ${_RALPH_COLOR_GREEN}--model${_RALPH_COLOR_NC} MODEL           Specific model to use (overrides auto-detection)
     ${_RALPH_COLOR_GREEN}--gitdiff-exclude${_RALPH_COLOR_NC} FILE  Path to gitdiff exclude file
@@ -1148,6 +1148,7 @@ ${_RALPH_COLOR_YELLOW}Options:${_RALPH_COLOR_NC}
     ${_RALPH_COLOR_GREEN}-i, --interactive${_RALPH_COLOR_NC}        Pause for user input between iterations
     ${_RALPH_COLOR_GREEN}--resume${_RALPH_COLOR_NC}                Resume from last checkpoint
     ${_RALPH_COLOR_GREEN}--harness${_RALPH_COLOR_NC} MODE         fast (default) or adaptive guidance
+    ${_RALPH_COLOR_GREEN}tasks${_RALPH_COLOR_NC} COMMAND          Queue local Ollama patches or hosted Copilot PRs
     ${_RALPH_COLOR_GREEN}harness${_RALPH_COLOR_NC} COMMAND        Inspect plans, evaluate proposals, promote or roll back
     ${_RALPH_COLOR_GREEN}--diff-context${_RALPH_COLOR_NC}          Include recent git diffs in context
     ${_RALPH_COLOR_GREEN}--context${_RALPH_COLOR_NC} FILE          Add file to context (repeatable)
@@ -1225,13 +1226,9 @@ ${_RALPH_COLOR_YELLOW}List Overrides (better defaults + override):${_RALPH_COLOR
     RALPH_MODEL_FAMILIES    Preferred model-family regex for routing (default: gemini|glm|claude)
     RALPH_SANDBOX_ALLOW_ENV Extra env vars to pass through into the sandbox
 
-${_RALPH_COLOR_YELLOW}Jules Remote Executor:${_RALPH_COLOR_NC}
-    JULES_API_KEY           API key for Jules REST requests
-    RALPH_JULES_SOURCE      Connected Jules source resource (sources/)
-    RALPH_JULES_MODE        pr (default) or patch
-    RALPH_JULES_POLL_INTERVAL
-                            Poll cadence in seconds (default: 15)
-    RALPH_JULES_TIMEOUT     Max wait seconds per Ralph iteration (default: 7200)
+${_RALPH_COLOR_YELLOW}Replacing Jules${_RALPH_COLOR_NC}
+    ralph tasks --help      Asynchronous PRs and patch drafts. See docs/TASKS.md.
+    --tool codex            Example synchronous replacement for the coding loop.
 
 EOF
     exit 0

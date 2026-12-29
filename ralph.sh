@@ -1,6 +1,6 @@
 #!/bin/bash
 # Ralph Wiggum - Long-running AI agent loop
-# Usage: ./ralph.sh [--tool opencode|claude|amp|agy|codex|jules] [--max-iterations N] [--model MODEL] [--no-archive]
+# Usage: ./ralph.sh [--tool opencode|claude|amp|agy|codex] [--max-iterations N] [--model MODEL] [--no-archive]
 
 set -euo pipefail
 
@@ -12,6 +12,12 @@ while [ -h "$SOURCE" ]; do
   [[ $SOURCE != /* ]] && SOURCE="$DIR/$SOURCE"
 done
 SCRIPT_DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
+
+# Queued coding tasks are independent of project shell configuration.
+if [[ "${1:-}" == tasks ]]; then
+    shift
+    exec python3 -ISB "$SCRIPT_DIR/lib/tasks.py" "$@"
+fi
 
 # Operator-owned experiment state must be accessed before project configuration.
 if [[ "${1:-}" == harness ]]; then
