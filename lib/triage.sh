@@ -1264,13 +1264,116 @@ triage_autofix_ci() {
 ⚠️ Agent-generated — please review before merging." "$apply" "" "ci:$repo" "$default_branch" "$run_id" "$run_url"
 }
 
+# A generated file (a compiled agentic workflow `*.lock.yml`, or a header that says `DO NOT EDIT`,
+# `@generated` or `gh-aw-metadata`) is rebuilt from a source file, so a hand edit is lost on the
+# next regeneration. Its fix belongs in that source, not in an autofix PR.
+# _triage_generated_file_reason <repo> <ref> <path>: prints why and returns 0 when generated,
+# returns 1 when not (or when the file can't be read), 75 on a transient GitHub failure.
+_triage_generated_file_reason() {
+    local repo="$1" ref="$2" path="$3" enc enc_ref content header rc=0
+    [[ -n "$path" ]] || return 1
+    # Scanner-reported path: never let `..`, `.` or an absolute path steer the API request.
+    case "/$path/" in */../*|*/./*|//*) return 1 ;; esac
+    case "$path" in
+        .github/workflows/*.lock.yml|.github/workflows/*.lock.yaml)
+            printf 'compiled agentic workflow (*.lock.yml)'
+            return 0 ;;
+    esac
+    enc=$(jq -rn --arg p "$path" '$p | split("/") | map(@uri) | join("/")' 2>/dev/null) || return 1
+    enc_ref=$(jq -rn --arg r "$ref" '$r | @uri' 2>/dev/null) || return 1
+    content=$(_triage_gh_or_transient "reading the header of $path" "$repo" gh api -H "Accept: application/vnd.github.raw+json" "repos/$repo/contents/$enc?ref=$enc_ref") || rc=$?
+    if [[ "$rc" -eq 75 ]]; then return 75; elif [[ "$rc" -ne 0 ]]; then return 1; fi
+    header=$(head -n 40 <<< "$content") || header=""
+    if grep -qE 'DO NOT EDIT|@generated|gh-aw-metadata' <<< "$header"; then
+        printf 'its header marks it generated'
+        return 0
+    fi
+    return 1
+}
+
+# _triage_pick_security_alert <repo> <ref> <alerts-json-array>
+# Prints the highest-severity open alert whose file is not generated, logging each generated-file
+# alert it passes over. Prints nothing when no alert is fixable by hand. Returns 75 when a header
+# lookup was deferred (transient failure, or RALPH_AUTOFIX_GENERATED_LOOKUPS files checked without
+# a pick) — the caller then does nothing this tick rather than fix a file it could not check.
+_triage_pick_security_alert() {
+    local repo="$1" ref="$2" alerts="$3"
+    local sorted count i cand cpath key reason grc num crule lookups=0 skipped=0
+    local max="${RALPH_AUTOFIX_GENERATED_LOOKUPS:-10}"
+    [[ "$max" =~ ^[0-9]+$ ]] || max=10
+    local -A verdict
+    verdict=()
+    sorted=$(jq -c 'def rank: {"critical":0,"high":1,"error":1,"medium":2,"warning":2,"low":3,"note":3}[.rule.security_severity_level // .rule.severity // ""] // 4;
+        [arrays | sort_by(rank)[]]' <<< "$alerts" 2>/dev/null) || sorted='[]'
+    count=$(jq 'length' <<< "$sorted" 2>/dev/null) || count=0
+    for ((i = 0; i < count; i++)); do
+        cand=$(jq -c ".[$i]" <<< "$sorted") || continue
+        cpath=$(jq -r '.most_recent_instance.location.path // ""' <<< "$cand") || cpath=""
+        key="p:$cpath"
+        if [[ -z "${verdict[$key]+set}" ]]; then
+            if [[ "$lookups" -ge "$max" ]]; then
+                log_warning "[$repo] deferred autofix: checked $lookups file(s) for a generated header without finding a fixable alert (RALPH_AUTOFIX_GENERATED_LOOKUPS=$max)."
+                return 75
+            fi
+            lookups=$((lookups + 1))
+            grc=0
+            reason=$(_triage_generated_file_reason "$repo" "$ref" "$cpath") || grc=$?
+            [[ "$grc" -eq 75 ]] && return 75
+            if [[ "$grc" -eq 0 ]]; then verdict[$key]="$reason"; else verdict[$key]=""; fi
+        fi
+        if [[ -n "${verdict[$key]}" ]]; then
+            num=$(jq -r '.number // "?"' <<< "$cand") || num="?"
+            crule=$(jq -r '.rule.id // "alert"' <<< "$cand") || crule="alert"
+            log_info "[$repo] skipping code-scanning alert #$num ($crule): $cpath is a generated file (${verdict[$key]}). Fix its source and regenerate."
+            skipped=$((skipped + 1))
+            continue
+        fi
+        printf '%s' "$cand"
+        return 0
+    done
+    [[ "$skipped" -gt 0 ]] && log_info "[$repo] all $skipped open code-scanning alert(s) are in generated files — nothing to fix by hand."
+    return 0
+}
+
+# _triage_security_alert_group <repo> <alerts-json-array> <top-alert-json>
+# Prints a JSON array of the OTHER open alerts with the same rule in the same file as the top one,
+# so one PR fixes them together (seven unpinned actions in one workflow become one PR, not seven).
+# Leaves out alerts that another open ralph fix PR already covers, and caps the group at
+# RALPH_AUTOFIX_GROUP_MAX alerts including the top one (default 10; 1 turns grouping off).
+# Prints [] when there is nothing to add or the open-PR lookup fails: the top alert is then fixed
+# on its own, exactly as before.
+_triage_security_alert_group() {
+    local repo="$1" alerts="$2" top="$3" siblings prs taken rc=0
+    local max="${RALPH_AUTOFIX_GROUP_MAX:-10}"
+    [[ "$max" =~ ^[0-9]+$ && "$max" -ge 1 ]] || max=10
+    siblings=$(jq -c --argjson top "$top" '
+        [arrays[] | select((.number | type) == "number" and .number != $top.number
+            and (.rule.id // "") == ($top.rule.id // "")
+            and (.most_recent_instance.location.path // "") == ($top.most_recent_instance.location.path // ""))]
+        | sort_by(.number)' <<< "$alerts" 2>/dev/null) || siblings='[]'
+    if [[ "$max" -le 1 || "$(jq 'length' <<< "$siblings" 2>/dev/null || echo 0)" == "0" ]]; then
+        printf '[]'
+        return 0
+    fi
+    prs=$(_triage_gh_or_transient "listing open security fix PRs" "$repo" gh pr list --repo "$repo" --state open --search "ralph-fix:sec in:body" --limit 100 --json body) || rc=$?
+    if [[ "$rc" -ne 0 ]] || ! taken=$(jq -c 'if type != "array" or length >= 100 then error("incomplete PR lookup")
+            else [.[].body // "" | scan("<!-- ralph-fix:sec:([0-9]+) -->") | .[0] | tonumber] | unique end' <<< "$prs" 2>/dev/null); then
+        log_warning "[$repo] could not list open security fix PRs; fixing the top alert on its own."
+        printf '[]'
+        return 0
+    fi
+    jq -c --argjson taken "$taken" --argjson keep "$((max - 1))" \
+        '[.[] | select(.number as $n | ($taken | index($n)) == null)] | .[:$keep]' <<< "$siblings" 2>/dev/null || printf '[]'
+}
+
 # Remediate a code-scanning (CodeQL etc.) alert -> PR against the default branch (where the alert's
-# code lives). Picks the highest-severity open alert, or a specific one via alert_override.
+# code lives). Picks the highest-severity open alert outside generated files, plus the other open
+# alerts with the same rule in the same file, or a specific one via alert_override.
 # (Dependabot dependency bumps are intentionally left to Dependabot/renovate.)
 triage_autofix_security() {
     local repo="$1" apply="${2:-0}" alert_override="${3:-}"
     local default_branch alert_json number rule sev desc help path line branch prompt workflow_context workflow_path prompt_path workflow_note
-    local default_rc=0 alert_rc=0
+    local default_rc=0 alert_rc=0 group='[]'
     default_branch=$(_triage_default_branch "$repo") || default_rc=$?
     if [[ "$default_rc" -eq 75 ]]; then return 0; elif [[ "$default_rc" -ne 0 ]]; then return 1; fi
     if [[ -n "$alert_override" ]]; then
@@ -1278,16 +1381,29 @@ triage_autofix_security() {
         if [[ "$alert_rc" -eq 75 ]]; then return 0; elif [[ "$alert_rc" -ne 0 ]]; then log_error "[$repo] code-scanning alert $alert_override not found (or code scanning disabled): $alert_json"; return 1; fi
         number=$(printf '%s' "$alert_json" | jq -r '.number // empty' 2>/dev/null || true)
         [[ -z "$number" ]] && { log_error "[$repo] code-scanning alert $alert_override not found (or code scanning disabled)."; return 1; }
+        # An explicit alert still never gets a hand edit to a generated file.
+        local gen_reason gen_rc=0
+        gen_reason=$(_triage_generated_file_reason "$repo" "$default_branch" "$(printf '%s' "$alert_json" | jq -r '.most_recent_instance.location.path // ""' 2>/dev/null)") || gen_rc=$?
+        if [[ "$gen_rc" -eq 75 ]]; then return 0
+        elif [[ "$gen_rc" -eq 0 ]]; then
+            log_warning "[$repo] code-scanning alert #$number is in a generated file ($gen_reason) — not editing it by hand. Fix its source and regenerate."
+            return 0
+        fi
     else
-        local alerts_list
+        local alerts_list total pick_rc=0
         alerts_list=$(_triage_gh_or_transient "listing code-scanning alerts" "$repo" gh api "repos/$repo/code-scanning/alerts?state=open&per_page=50") || alert_rc=$?
         if [[ "$alert_rc" -eq 75 ]]; then return 0; elif [[ "$alert_rc" -ne 0 ]]; then
             log_error "[$repo] failed to retrieve code-scanning alerts (enabled? token scope?): $alerts_list"
             return 1
         fi
-        alert_json=$(printf '%s' "$alerts_list" | jq -c 'def rank: {"critical":0,"high":1,"error":1,"medium":2,"warning":2,"low":3,"note":3}[.rule.security_severity_level // .rule.severity // ""] // 4; (arrays | sort_by(rank))[0] // {}' 2>/dev/null || echo '{}')
+        total=$(printf '%s' "$alerts_list" | jq 'if type == "array" then length else 0 end' 2>/dev/null || echo 0)
+        [[ "$total" =~ ^[0-9]+$ && "$total" -gt 0 ]] || { log_info "[$repo] no open code-scanning alerts — nothing to fix."; return 0; }
+        alert_json=$(_triage_pick_security_alert "$repo" "$default_branch" "$alerts_list") || pick_rc=$?
+        [[ "$pick_rc" -eq 75 ]] && return 0
         number=$(printf '%s' "$alert_json" | jq -r '.number // empty' 2>/dev/null || true)
-        [[ -z "$number" ]] && { log_info "[$repo] no open code-scanning alerts — nothing to fix."; return 0; }
+        # Empty: every open alert is in a generated file (the picker logged each one).
+        [[ -z "$number" ]] && return 0
+        group=$(_triage_security_alert_group "$repo" "$alerts_list" "$alert_json") || group='[]'
     fi
     rule=$(printf '%s' "$alert_json" | jq -r '.rule.id // .rule.name // "alert"' 2>/dev/null || true)
     sev=$(printf '%s'  "$alert_json" | jq -r '.rule.security_severity_level // .rule.severity // "warning"' 2>/dev/null || true)
@@ -1315,15 +1431,34 @@ triage_autofix_security() {
             log_warning "[$repo] code-scanning alert #$number appears workflow-backed ($workflow_path); source-only autofix will not open workflow-only PRs."
         fi
     fi
+    # Same rule, same file: one PR for the lot. Each extra alert's marker goes in the body too, so a
+    # later tick that ranks one of them first still finds this PR instead of opening a second one.
+    local group_count group_note="" title_suffix="" group_markers="" body_head g_lines g_nums
+    group_count=$(( 1 + $(jq 'length' <<< "$group" 2>/dev/null || echo 0) ))
+    if [[ "$group_count" -gt 1 ]]; then
+        g_lines=$(jq -r '[.[].most_recent_instance.location.start_line // 0 | tostring] | join(", ")' <<< "$group")
+        g_nums=$(jq -r '[.[].number | "#\(.)"] | join(", ")' <<< "$group")
+        group_note=$(printf '\nThe same rule also flagged %s at line(s) %s (alert(s) %s). Fix those too, the same way, in this one change.' "$prompt_path" "$g_lines" "$g_nums")
+        title_suffix=" ($group_count alerts)"
+        group_markers=$(jq -r '.[].number | "<!-- ralph-fix:sec:\(.) -->"' <<< "$group")
+        body_head="Automated remediation of $group_count code-scanning alerts (#$number, $g_nums; $rule, $sev) in \`$path\` at lines $line, $g_lines by \`ralph triage --fix-security\`."
+        log_info "[$repo] fixing $group_count $rule alerts in $path together (#$number, $g_nums)."
+    else
+        body_head="Automated remediation of code-scanning alert #$number ($rule, $sev) at \`$path:$line\` by \`ralph triage --fix-security\`."
+    fi
+    local body="$body_head
+
+⚠️ Agent-generated security fix — review carefully before merging."
+    [[ -n "$group_markers" ]] && body="$body
+
+$group_markers"
     # Alert description/guidance is tool-authored text — fence it before it enters the prompt.
     desc=$(_triage_sanitize_untrusted "scan-description" "$desc")
     help=$(_triage_sanitize_untrusted "scan-guidance" "$help")
-    prompt=$(printf 'GitHub code scanning flagged a %s-severity issue (%s) in %s at %s:%s.\nOriginal alert path: %s:%s.%s\n\nDescription: %s\n\nGuidance: %s\n\n%s' "$sev" "$rule" "$repo" "$prompt_path" "$line" "$path" "$line" "$workflow_note" "$desc" "$help" "$scope_clause")
+    prompt=$(printf 'GitHub code scanning flagged a %s-severity issue (%s) in %s at %s:%s.\nOriginal alert path: %s:%s.%s%s\n\nDescription: %s\n\nGuidance: %s\n\n%s' "$sev" "$rule" "$repo" "$prompt_path" "$line" "$path" "$line" "$workflow_note" "$group_note" "$desc" "$help" "$scope_clause")
     _triage_apply_fix "$repo" "$default_branch" "$branch" "$prompt" \
-        "fix(security): $rule ($sev) in $path" \
-        "Automated remediation of code-scanning alert #$number ($rule, $sev) at \`$path:$line\` by \`ralph triage --fix-security\`.
-
-⚠️ Agent-generated security fix — review carefully before merging." "$apply" "$workflow_context" "sec:$number" "$default_branch"
+        "fix(security): $rule ($sev) in $path$title_suffix" \
+        "$body" "$apply" "$workflow_context" "sec:$number" "$default_branch"
 }
 
 # Parse the GraphQL reviewThreads payload -> TSV of UNRESOLVED threads: id\tauthor\tpath\tline\tbody.

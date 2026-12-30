@@ -421,6 +421,17 @@ the model. In workflow mode the staged change must modify just the identified wo
 Source findings cannot include workflow edits in either mode. Ralph asks the model to preserve
 permissions, triggers, actor checks and credentials. Review the actual diff before merging.
 
+**Generated files and grouped alerts.** `--fix-security` skips an alert whose file is generated:
+a compiled agentic workflow (`.github/workflows/*.lock.yml`), or a file whose first 40 lines say
+`DO NOT EDIT`, `@generated` or `gh-aw-metadata`. A hand edit there is lost the next time the file
+is regenerated, so Ralph logs the alert as "fix its source and regenerate" and moves on to the
+next one. Checking a header costs one API lookup per file, at most
+`RALPH_AUTOFIX_GENERATED_LOOKUPS` per repository per run. Ralph also fixes the other open alerts
+with the same rule in the same file in the same PR, up to `RALPH_AUTOFIX_GROUP_MAX` alerts, so
+five unpinned actions in one workflow become one PR instead of five. Alerts another open Ralph
+fix PR already covers are left out, and each grouped alert's `ralph-fix:` marker goes in the PR
+body so a later run never opens a second PR for it.
+
 The safety model is unchanged — allowlist-scoped, never pushed to a default branch, opened as a
 PR for a human to merge. On top of that, the mode is deliberately narrow:
 
@@ -702,6 +713,8 @@ Common environment variables:
 | `SYNAPSE_GROUND_TOPK` / `SYNAPSE_GROUND_PROMPT_CHARS` | Bound in-loop Synapse retrieval result count and prompt-instruction excerpt size. |
 | `RALPH_TARGETS` | Comma-separated GitHub triage allowlist. |
 | `RALPH_TRIAGE_CONCURRENCY` | Concurrent repositories for triage actions (default `1`). Output stays in target order. A completed worker releases its slot. The read-only report runs sequentially. |
+| `RALPH_AUTOFIX_GROUP_MAX` | Most code-scanning alerts `--fix-security` fixes in one PR when they share a rule and a file, default `10` (top alert included; `1` turns grouping off). |
+| `RALPH_AUTOFIX_GENERATED_LOOKUPS` | Most files `--fix-security` checks for a generated-file header per repository per run before deferring, default `10`. |
 | `RALPH_AUTOFIX_BREAKER_THRESHOLD` | Consecutive provider failures that stop new work (default `3`). In parallel mode this follows completion order. Already admitted workers finish. |
 | `RALPH_TRIAGE_WORKDIR` | Parent directory for autofix clone workspaces. Defaults to `$XDG_CACHE_HOME/ralph/work` (else `~/.cache/ralph/work`) — a **disk-backed** location, since clone + agent builds (`npm install`, `tsc`, `cargo`) are disk-heavy and a full RAM-backed `/tmp` (tmpfs) makes checkouts fail with ENOSPC. Falls back to the system temp dir if the base can't be created. |
 | `RALPH_TRIAGE_WORKDIR_TTL_HOURS` | Age past which an orphaned autofix clone workspace is reclaimed, default `6`. Triage sweeps `RALPH_TRIAGE_WORKDIR` at startup because the per-run cleanup trap cannot fire when a patrol is SIGKILLed (reboot, OOM), leaving tens of MB per clone behind. Only `tmp.*` directories directly under the base are removed, and only past the TTL, so a concurrent triage is never disturbed. |
