@@ -1478,15 +1478,49 @@ _triage_delta_comment() {
     return 0
 }
 
-# Verify ralph's OWN open fix PRs against their CI and build a ralph-ready merge queue.
-# Green -> label ralph-ready (+ one-time comment). Red -> remove the label, comment once, and
+# Labels on ralph's own fix PRs. The review label means "checks passed, a human still has to
+# review it" — not approved, not safe to merge unseen (green CI does not prove the fix is right).
+# The pre-rename name is only ever removed, so open PRs labelled before the rename move over to
+# the new labels on their next verify tick.
+RALPH_TRIAGE_LEGACY_READY_LABEL="ralph-ready"
+_triage_review_label()  { printf '%s' "${RALPH_REVIEW_LABEL:-ralph: needs review}"; }
+_triage_failing_label() { printf '%s' "${RALPH_FAILING_LABEL:-ralph: checks failing}"; }
+
+# _triage_set_fix_label <repo> <pr> <view-json> <label> <color> <description> [<drop-label>...]
+# One `gh pr edit` that adds <label> (creating it in the repo first when the PR lacks it) and
+# removes each <drop-label> the PR carries. Makes no call at all when the labels are already right.
+_triage_set_fix_label() {
+    local repo="$1" n="$2" view="$3" label="$4" color="$5" desc="$6"
+    shift 6
+    local names drop
+    local -a args
+    args=()
+    names=$(printf '%s' "$view" | jq -c '[.labels[]?.name]' 2>/dev/null) || names='[]'
+    if ! jq -e --arg l "$label" 'index($l) != null' <<< "$names" >/dev/null 2>&1; then
+        _triage_gh_or_transient "creating label '$label'" "$repo" gh label create "$label" --repo "$repo" --color "$color" --description "$desc" >/dev/null 2>&1 || true
+        args+=(--add-label "$label")
+    fi
+    for drop in "$@"; do
+        [[ -n "$drop" && "$drop" != "$label" ]] || continue
+        if jq -e --arg l "$drop" 'index($l) != null' <<< "$names" >/dev/null 2>&1; then
+            args+=(--remove-label "$drop")
+        fi
+    done
+    [[ ${#args[@]} -gt 0 ]] || return 0
+    _triage_gh_or_transient "labelling PR #$n" "$repo" gh pr edit "$n" --repo "$repo" "${args[@]}" >/dev/null 2>&1 || true
+}
+
+# Verify ralph's OWN open fix PRs against their CI and build the review queue.
+# Green + mergeable -> review label (+ one-time comment). Red -> failing label, comment once, and
 # record an autofix_failed signal. NEVER merges. DRY-RUN by default.
 triage_verify_fixes() {
     local repo="$1" apply="${2:-0}"
     local list rc=0
     list=$(_triage_gh_or_transient "listing ralph fix PRs" "$repo" gh pr list --repo "$repo" --state open --search "ralph-fix in:body" --json number --jq '.[].number') || rc=$?
     if [[ "$rc" -eq 75 ]]; then return 0; elif [[ "$rc" -ne 0 ]]; then log_error "[$repo] verify: failed to list fix PRs."; return 1; fi
-    local ready=0 failing=0 pending=0 n view state merge has_ready has_verified has_failmark body
+    local ready=0 failing=0 pending=0 n view state merge has_verified has_failmark body
+    local review_label failing_label
+    review_label=$(_triage_review_label); failing_label=$(_triage_failing_label)
     while IFS= read -r n; do
         [[ "$n" =~ ^[0-9]+$ ]] || continue
         view=$(_triage_gh_or_transient "reading PR #$n" "$repo" gh pr view "$n" --repo "$repo" --json number,statusCheckRollup,mergeable,comments,labels,body) || continue
@@ -1505,21 +1539,23 @@ triage_verify_fixes() {
               elif (($c | length) > 0) and ($c | all((.conclusion // .state) as $s | $s == "SUCCESS" or $s == "NEUTRAL" or $s == "SKIPPED" or $s == "COMPLETED")) then "green"
               else "pending" end' 2>/dev/null)
         merge=$(printf '%s' "$view" | jq -r '.mergeable // ""' 2>/dev/null)
-        has_ready=$(printf '%s' "$view" | jq -r '[.labels[]?.name] | index("ralph-ready") // empty' 2>/dev/null)
         has_verified=$(printf '%s' "$view" | jq -r '[.comments[]?.body] | map(select(test("<!-- ralph-verified -->"))) | length' 2>/dev/null)
         has_failmark=$(printf '%s' "$view" | jq -r '[.comments[]?.body] | map(select(test("<!-- ralph-fix-failed -->"))) | length' 2>/dev/null)
         if [[ "$state" == "green" && "$merge" == "MERGEABLE" ]]; then
             ready=$((ready+1))
             if [[ "$apply" == "1" ]]; then
-                _triage_gh_or_transient "creating ralph-ready label" "$repo" gh label create ralph-ready --repo "$repo" --color 0E8A16 --description "Ralph autofix: CI green, ready to merge" >/dev/null 2>&1 || true
-                [[ -z "$has_ready" ]] && _triage_gh_or_transient "labelling PR #$n" "$repo" gh pr edit "$n" --repo "$repo" --add-label ralph-ready >/dev/null 2>&1 || true
-                [[ "${has_verified:-0}" == "0" ]] && _triage_gh_or_transient "commenting on PR #$n" "$repo" gh pr comment "$n" --repo "$repo" --body "Ralph verified: CI is green and the PR is mergeable — ready for your review/merge.
+                _triage_set_fix_label "$repo" "$n" "$view" "$review_label" FBCA04 \
+                    "Automated fix by Ralph. Checks passed; needs your review before merging." \
+                    "$RALPH_TRIAGE_LEGACY_READY_LABEL" "$failing_label"
+                [[ "${has_verified:-0}" == "0" ]] && _triage_gh_or_transient "commenting on PR #$n" "$repo" gh pr comment "$n" --repo "$repo" --body "Ralph: checks passed and this PR is mergeable. It still needs your review before merging.
 <!-- ralph-verified -->" >/dev/null 2>&1 || true
             fi
         elif [[ "$state" == "red" ]]; then
             failing=$((failing+1))
             if [[ "$apply" == "1" ]]; then
-                [[ -n "$has_ready" ]] && _triage_gh_or_transient "removing ralph-ready from PR #$n" "$repo" gh pr edit "$n" --repo "$repo" --remove-label ralph-ready >/dev/null 2>&1 || true
+                _triage_set_fix_label "$repo" "$n" "$view" "$failing_label" D93F0B \
+                    "Automated fix by Ralph. Checks are failing; not ready to merge." \
+                    "$review_label" "$RALPH_TRIAGE_LEGACY_READY_LABEL"
                 [[ "${has_failmark:-0}" == "0" ]] && _triage_gh_or_transient "commenting on PR #$n" "$repo" gh pr comment "$n" --repo "$repo" --body "Ralph: CI is failing on this autofix — the fix did not hold. Left open for revision; not merging.
 <!-- ralph-fix-failed -->" >/dev/null 2>&1 || true
                 record_signal autofix_failed "Ralph autofix PR failed CI in $repo" "ralph fix PR #$n in $repo has failing CI" "revise or close the autofix PR" "triage,autofix" high "triage" >/dev/null 2>&1 || true

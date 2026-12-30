@@ -319,7 +319,7 @@ fi
 
 if [[ "$skip_triage" != "1" ]]; then
     if [[ "$code_write_apply" == "1" ]]; then
-        printf 'verifying ralph fix PRs (ready-to-merge queue)...\n'
+        printf 'verifying ralph fix PRs (review queue)...\n'
         "$ralph_bin" triage --verify-fixes --apply || printf 'WARNING: verify-fixes pass failed\n' >&2
     fi
     # All apply effects require an active scope. Optional sync is fail-open.

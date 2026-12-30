@@ -951,14 +951,50 @@ gh() {
 }
 out=$(triage_verify_fixes "o/r" 1 2>&1)
 printf '%s' "$out" | grep -qE 'verify: 1 ready, 1 failing' && ok "summary counts green vs red" || bad "bad summary: $out"
-grep -qE 'pr edit 10 .*--add-label ralph-ready' "$GHLOG" && ok "green PR labelled ralph-ready" || bad "green not labelled: $(cat "$GHLOG")"
-grep -qE 'pr edit 11 .*--remove-label ralph-ready' "$GHLOG" && ok "red PR ralph-ready removed" || bad "red label not removed: $(cat "$GHLOG")"
+grep -qF 'pr edit 10 --repo o/r --add-label ralph: needs review' "$GHLOG" && ok "green PR labelled for review" || bad "green not labelled: $(cat "$GHLOG")"
+grep -qF 'pr edit 11 --repo o/r --add-label ralph: checks failing --remove-label ralph-ready' "$GHLOG" && ok "red PR gets the failing label and loses the legacy one" || bad "red labels wrong: $(cat "$GHLOG")"
+grep -qF 'still needs your review before merging' "$GHLOG" && ok "green comment asks for review rather than saying ready to merge" || bad "green comment wording: $(cat "$GHLOG")"
 grep -qi 'pr merge' "$GHLOG" && bad "verify tried to MERGE" || ok "verify never merges"
 find "$SIGNAL_DIR" -name '*.json' -not -path '*/.archive/*' | grep -q . && ok "red fix records an autofix_failed signal" || bad "no failure signal recorded"
 # dry-run writes nothing
 : > "$GHLOG"
 triage_verify_fixes "o/r" 0 >/dev/null 2>&1
 grep -qE 'pr edit|pr comment|label create' "$GHLOG" && bad "dry-run wrote to GitHub" || ok "dry-run performs no writes"
+unset -f gh; unset SIGNAL_DIR
+
+echo "== triage --verify-fixes: review/failing label swaps and legacy ralph-ready migration =="
+unset -f gh
+export SIGNAL_DIR="$TMP/vf-sig-labels"; rm -rf "$SIGNAL_DIR"; init_signals
+GHLOG="$TMP/gh-verify-labels"; : > "$GHLOG"
+# #30 green, still carries the pre-rename label (labelled before the rename)
+# #31 green, already labelled for review and commented: must make no write at all
+# #32 green, carries the failing label from an earlier red run
+# #33 red, carries the review label from an earlier green run
+gh() {
+    echo "gh $*" >> "$GHLOG"
+    case "$*" in
+        *"pr list"*"ralph-fix"*) printf '30\n31\n32\n33\n' ;;
+        *"pr view 30"*) printf '{"number":30,"statusCheckRollup":[{"conclusion":"SUCCESS"}],"mergeable":"MERGEABLE","comments":[],"labels":[{"name":"ralph-ready"}],"body":"<!-- ralph-fix:sec:30 -->"}\n' ;;
+        *"pr view 31"*) printf '{"number":31,"statusCheckRollup":[{"conclusion":"SUCCESS"}],"mergeable":"MERGEABLE","comments":[{"body":"ok\\n<!-- ralph-verified -->"}],"labels":[{"name":"ralph: needs review"}],"body":"<!-- ralph-fix:sec:31 -->"}\n' ;;
+        *"pr view 32"*) printf '{"number":32,"statusCheckRollup":[{"conclusion":"SUCCESS"}],"mergeable":"MERGEABLE","comments":[],"labels":[{"name":"ralph: checks failing"},{"name":"security"}],"body":"<!-- ralph-fix:sec:32 -->"}\n' ;;
+        *"pr view 33"*) printf '{"number":33,"statusCheckRollup":[{"conclusion":"FAILURE"}],"mergeable":"MERGEABLE","comments":[],"labels":[{"name":"ralph: needs review"}],"body":"<!-- ralph-fix:sec:33 -->"}\n' ;;
+        *"label create"*|*"pr edit"*|*"pr comment"*) : ;;
+        *) printf '\n' ;;
+    esac
+}
+triage_verify_fixes "o/r" 1 >/dev/null 2>&1
+grep -qF 'pr edit 30 --repo o/r --add-label ralph: needs review --remove-label ralph-ready' "$GHLOG" && ok "legacy ralph-ready swapped for the review label in one edit" || bad "legacy migration missing: $(cat "$GHLOG")"
+grep -qE 'pr (edit|comment) 31 ' "$GHLOG" && bad "already-labelled PR #31 was written to: $(cat "$GHLOG")" || ok "already-labelled PR makes no label or comment call"
+grep -qF 'pr edit 32 --repo o/r --add-label ralph: needs review --remove-label ralph: checks failing' "$GHLOG" && ok "a PR that went green drops the failing label" || bad "green swap missing: $(cat "$GHLOG")"
+grep -qE 'remove-label security' "$GHLOG" && bad "removed an unrelated human label: $(cat "$GHLOG")" || ok "unrelated labels are left alone"
+grep -qF 'pr edit 33 --repo o/r --add-label ralph: checks failing --remove-label ralph: needs review' "$GHLOG" && ok "a PR that went red drops the review label" || bad "red swap missing: $(cat "$GHLOG")"
+grep -qF 'label create ralph: needs review --repo o/r --color FBCA04' "$GHLOG" && ok "review label created yellow" || bad "review label create: $(cat "$GHLOG")"
+grep -qF 'label create ralph: checks failing --repo o/r --color D93F0B' "$GHLOG" && ok "failing label created red" || bad "failing label create: $(cat "$GHLOG")"
+grep -qE -- '--add-label ralph-ready|label create ralph-ready' "$GHLOG" && bad "the legacy label was added or created: $(cat "$GHLOG")" || ok "the legacy label is never added or created"
+: > "$GHLOG"
+RALPH_REVIEW_LABEL="autofix: review" RALPH_FAILING_LABEL="autofix: failing" triage_verify_fixes "o/r" 1 >/dev/null 2>&1
+grep -qF 'pr edit 30 --repo o/r --add-label autofix: review --remove-label ralph-ready' "$GHLOG" && ok "RALPH_REVIEW_LABEL overrides the review label" || bad "review label override: $(cat "$GHLOG")"
+grep -qF 'pr edit 33 --repo o/r --add-label autofix: failing' "$GHLOG" && ok "RALPH_FAILING_LABEL overrides the failing label" || bad "failing label override: $(cat "$GHLOG")"
 unset -f gh; unset SIGNAL_DIR
 
 echo "== triage --verify-fixes: never touches a human PR that merely mentions ralph-fix in prose =="
@@ -980,7 +1016,7 @@ gh() {
 }
 out=$(triage_verify_fixes "o/r" 1 2>&1)
 grep -qE 'pr edit 20|pr comment 20' "$GHLOG" && bad "human PR #20 was written to: $(cat "$GHLOG")" || ok "human PR #20 (no marker) left untouched"
-grep -qE 'pr edit 21 .*--add-label ralph-ready' "$GHLOG" && ok "properly-marked PR #21 still labelled ralph-ready" || bad "marked PR #21 not processed: $(cat "$GHLOG")"
+grep -qF 'pr edit 21 --repo o/r --add-label ralph: needs review' "$GHLOG" && ok "properly-marked PR #21 still labelled for review" || bad "marked PR #21 not processed: $(cat "$GHLOG")"
 find "$SIGNAL_DIR" -name '*.json' -not -path '*/.archive/*' | grep -q . && bad "human PR #20 wrongly triggered an autofix_failed signal" || ok "no signal recorded for the untouched human PR"
 unset -f gh; unset SIGNAL_DIR
 
