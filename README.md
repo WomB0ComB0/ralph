@@ -437,7 +437,7 @@ Leave it off for unattended patrols unless you specifically want CI definitions 
 
 **Autonomous up to the merge.** In apply modes (typically on the [org patrol](#public-org-patrol)),
 Ralph opens verified `ralph/fix-*` PRs unattended and labels the green, mergeable ones
-`ralph-ready` — then **stops**. It never merges, never touches a default branch, and only
+`ralph: needs review` — then **stops**. It never merges, never touches a default branch, and only
 ever writes source-only changes on an allowlist. The merge stays your call.
 
 ```mermaid
@@ -445,7 +445,7 @@ flowchart LR
     subgraph auto["🤖 Autonomous — allowlisted, unattended"]
         direction LR
         O["Observe<br/>red CI"] --> X["Fix on ralph/fix-*<br/>(source-only)"]
-        X --> V["Verify<br/>green + mergeable"] --> R["Label<br/>ralph-ready"]
+        X --> V["Verify<br/>green + mergeable"] --> R["Label<br/>ralph: needs review"]
     end
     R ==>|"⛔ never merges"| H["👤 You<br/>review + merge"]
 ```
@@ -598,11 +598,11 @@ export RALPH_ORG_CODE_WRITE_TARGETS='owner/api,owner/web'
 scripts/org-patrol --org <github-org>
 ```
 
-Each tick: `org-patrol` refreshes the public target allowlist, opens idempotent `ralph/fix-*` CI-autofix PRs (marked with a `ralph-fix:` marker so a repeat tick is a no-op rather than a duplicate PR), then runs `ralph triage --verify-fixes --apply`, which re-checks CI on Ralph's own open fix PRs and labels the green ones `ralph-ready` (and flags the red ones instead of leaving them silently stuck). That `ralph-ready` label is a merge queue that grows on every patrol tick. A human (or a separate, explicitly-authorized process) merges it:
+Each tick: `org-patrol` refreshes the public target allowlist, opens idempotent `ralph/fix-*` CI-autofix PRs (marked with a `ralph-fix:` marker so a repeat tick is a no-op rather than a duplicate PR), then runs `ralph triage --verify-fixes --apply`, which re-checks CI on Ralph's own open fix PRs and labels the green ones `ralph: needs review` (and labels the red ones `ralph: checks failing` instead of leaving them silently stuck). That `ralph: needs review` label is a review queue that grows on every patrol tick. Green CI does not prove a fix is right, so a human (or a separate, explicitly-authorized process) reviews and merges it:
 
 ```bash
-gh pr list --repo <owner/repo> --label ralph-ready
-gh pr merge <pr-number> --repo <owner/repo>
+gh pr list --repo <owner/repo> --label "ralph: needs review"
+gh pr merge <pr-number> --repo <owner/repo>   # after you have reviewed it
 ```
 
 Ralph never merges its own PRs — there is no `gh pr merge` call anywhere in the triage or patrol code paths, and a test asserts it. Ralph also never touches `fix-security` autonomously in this workflow: only `fix-ci-apply` is recommended for unattended `RALPH_ORG_TRIAGE_MODE`; `fix-security-apply` remains a mode you run and review deliberately.
@@ -705,6 +705,8 @@ Common environment variables:
 | `RALPH_AUTOFIX_BREAKER_THRESHOLD` | Consecutive provider failures that stop new work (default `3`). In parallel mode this follows completion order. Already admitted workers finish. |
 | `RALPH_TRIAGE_WORKDIR` | Parent directory for autofix clone workspaces. Defaults to `$XDG_CACHE_HOME/ralph/work` (else `~/.cache/ralph/work`) — a **disk-backed** location, since clone + agent builds (`npm install`, `tsc`, `cargo`) are disk-heavy and a full RAM-backed `/tmp` (tmpfs) makes checkouts fail with ENOSPC. Falls back to the system temp dir if the base can't be created. |
 | `RALPH_TRIAGE_WORKDIR_TTL_HOURS` | Age past which an orphaned autofix clone workspace is reclaimed, default `6`. Triage sweeps `RALPH_TRIAGE_WORKDIR` at startup because the per-run cleanup trap cannot fire when a patrol is SIGKILLed (reboot, OOM), leaving tens of MB per clone behind. Only `tmp.*` directories directly under the base are removed, and only past the TTL, so a concurrent triage is never disturbed. |
+| `RALPH_REVIEW_LABEL` | Label `--verify-fixes` puts on Ralph's green, mergeable fix PRs, default `ralph: needs review`. It means "checks passed, needs a human review", not "safe to merge". Open fix PRs still carrying the pre-rename `ralph-ready` label are moved to it on the next verify. |
+| `RALPH_FAILING_LABEL` | Label for Ralph's fix PRs whose checks fail, default `ralph: checks failing`. The two labels are swapped as a PR goes red or green. |
 | `RALPH_TRIAGE_ALLOW_WORKFLOW` | Set to `1`/`true`/`yes`/`on` (or pass `--allow-workflow-fix`) to let autofix edit `.github/workflows/`. **Default off** — autofix is otherwise source-only. See [workflow autofix](#cross-repo-github-triage). Ralph's own `.github/` is stripped regardless. |
 | `RALPH_TRIAGE_CI_WINDOW` | Recent runs per repository (default `100`). The latest completed success or failure per workflow ID and branch decides which failures are current. `RALPH_TRIAGE_CI_LIMIT` defaults to `5` displayed failures. Raise the window to check more history. |
 | `RALPH_TRIAGE_CI_LOOKUPS` | Run lookups per repository per scan (default `25`) for recorded CI findings whose run is older than the window. Each lookup checks whether a newer run superseded the finding. Checks past the cap wait for the next scan. |

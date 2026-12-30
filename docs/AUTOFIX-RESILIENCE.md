@@ -19,7 +19,7 @@ work (failing CI, open code-scanning alerts, unresolved review comments) and, in
 an *apply* mode, spawns an AI agent to produce a fix, then opens a PR.
 
 The **trust boundary is fixed: autonomous up to the merge.** Ralph observes →
-fixes → verifies → labels `ralph-ready` → opens the PR, and **stops.** A human
+fixes → verifies → labels `ralph: needs review` → opens the PR, and **stops.** A human
 merges. Every mechanism below is designed to hold that line: never push the
 default branch, never merge, never edit its own control surface, and never open
 a PR it cannot stand behind.
@@ -66,7 +66,7 @@ This one incident defines the whole design: **an autonomous loop must make the
 | **Fail-open for observability, fail-closed for safety.** | The scratch monitor degrades to `null` on a measurement gap (never blocks a run); the quality gate rejects an *unmeasurable* diff (never ships it). |
 | **Every knob is opt-in and default-safe.** | Retention/timeout/workflow-autofix all default to off / no-change; turning them on can only help. |
 | **A failure's *class* must survive to the caller.** | Classified return codes (§6) so the loop can tell "environment" from "bad diff" from "transient." |
-| **Verification gates before promotion.** | A PR only gets `ralph-ready` after its CI is confirmed green; the quality gate runs *before* the push. |
+| **Verification gates before promotion.** | A PR only gets `ralph: needs review` after its CI is confirmed green; the quality gate runs *before* the push. |
 | **Evidence over assertion.** | Every autofix writes an evidence dir (`outcome.json`, `summary.json`, tool logs); "band=normal" is derived from measured warnings, not assumed. |
 | **Never impersonate.** | The bot commit identity can never default to a real account (§5.8). |
 | **The harness never edits its own control surface.** | Ralph's own `.github/` is stripped even in workflow-autofix mode. |
@@ -97,7 +97,7 @@ flowchart TD
     PUSH --> PR[open PR · agent-generated banner]
     RC69 --> BRK[breaker counts consecutive RC69]
     BRK -->|>= threshold| TRIP[autofix_circuit_open<br/>stop autofix phase]
-    LOOP --> VERIFY[verify ralph PRs → ralph-ready]
+    LOOP --> VERIFY["verify ralph PRs → ralph: needs review"]
     VERIFY --> MEM[memory sync]
     MEM --> RES[resource report<br/>+ scratch monitor + run-dir prune]
 ```
@@ -268,7 +268,7 @@ flowchart LR
   impersonation across an org; a missing `.gitignore` in one repo became repeated
   910-file artifact PRs. Defaults that touch the outside world must be safe by
   construction.
-- **The trust boundary earns its keep.** Hand-review of the `ralph-ready` queue
+- **The trust boundary earns its keep.** Hand-review of the review queue (then labelled `ralph-ready`)
   found roughly as many bad fixes as good ones; "human merges" is not ceremony.
 
 ---

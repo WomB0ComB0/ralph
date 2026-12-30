@@ -64,8 +64,8 @@ Ralph refuses to open a second PR for the same finding. Synapse documents use a 
 ### 1.4 Verification gates before promotion
 Nothing graduates on its own say-so. A candidate skill must survive a probation window
 (`RALPH_SKILL_REQUIRE_VERIFY`) before it can be approved. A fix PR is labeled
-`ralph-ready` only when CI is **green** and the PR is **mergeable** — and the label is
-removed again if it goes red. Promotion is a state transition guarded by evidence.
+`ralph: needs review` only when CI is **green** and the PR is **mergeable** — and the label is
+swapped for `ralph: checks failing` if it goes red. Promotion is a state transition guarded by evidence.
 
 ### 1.5 Human-in-the-loop at irreversible / outward-facing steps
 The merge button is irreversible-ish and consequential, so a human owns it. Security
@@ -299,12 +299,12 @@ for an existing open PR with that marker and **skips** if found — and **fails 
 (defers) if it cannot confirm due to a transient error (§1.2, §1.3). This is what makes
 autofix safe to run every 30 minutes without spamming PRs.
 
-### 5.4 The patrol and the ready queue
+### 5.4 The patrol and the review queue
 `scripts/org-patrol` (wrapped by a systemd user timer) runs the triage pass across the
 allowlist, then — in apply modes — runs `--verify-fixes`, which reads each fix PR's
-`statusCheckRollup`: green + mergeable → label **`ralph-ready`**; red → remove the label,
-comment once, and `record_signal autofix_failed` (feeding §3). `ralph-ready` is the
-operator's merge queue: `gh pr list --label ralph-ready`.
+`statusCheckRollup`: green + mergeable → label **`ralph: needs review`**; red → swap it for
+**`ralph: checks failing`**, comment once, and `record_signal autofix_failed` (feeding §3).
+`ralph: needs review` is the operator's review queue: `gh pr list --label "ralph: needs review"`.
 
 ---
 
@@ -328,7 +328,7 @@ flowchart LR
         OBS["Observe<br/>(patrol the allowlist)"] --> DEC["Decide<br/>what to fix"]
         DEC --> FIX["Fix<br/>(source-only, ralph/fix-* branch)"]
         FIX --> VER["Verify<br/>(CI green + mergeable?)"]
-        VER --> LBL["Label<br/>ralph-ready"]
+        VER --> LBL["Label<br/>ralph: needs review"]
     end
     subgraph human["👤 Human"]
         MRG["Review + click Merge"]
