@@ -185,6 +185,22 @@ next_rows, gaps = collect(project, ['runs'], cursors)
 check(len({r[1] for r in rows+next_rows}) == 71 and gaps == ['runs'],
       'file-bounded scan eventually reaches all entries')
 check(collect(project, ['runs'], {'runs': 71}) == (rows,gaps), 'stale offset wraps after shrink')
+# More run directories than the old 1024-name listing cap: a tracked caller
+# still pages through every run with no gap and returns to the start.
+for i in range(70, 1100):
+    folder = runs / f'custom-{i}'
+    folder.mkdir()
+    save(folder/'run.json', dict(body, run_id=folder.name))
+total = sum(1 for d in runs.iterdir() if d.name != 'latest' and (d / 'run.json').is_file())
+cursors, pages, seen, clean = {}, {}, set(), True
+for _ in range(total // 64 + 2):
+    rows, gaps = collect(project, ['runs'], cursors, pages=pages)
+    clean = clean and gaps == []
+    seen.update(r[1] for r in rows)
+    if cursors.get('runs') == 0:
+        break
+check(total > 1024 and clean and len(seen) == total and cursors['runs'] == 0,
+      'long listing pages to completion without a gap')
 check(not Path('EXECUTED').exists(), 'no execution')
 print(f'TOTAL: {checks} passed, 0 failed')
 PY
