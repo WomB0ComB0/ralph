@@ -9,6 +9,9 @@ mkdir bin src
 export PATH="$work/bin:$PATH" HOME="$work" RALPH_CTI_CONFIG="$work/policy"
 printf '{"targets":{"acme/app":"%s/src"},"feeds":["kev","ghsa"]}' "$work" >policy
 printf '{"dependencies":{"x":"1.0.0"}}' >src/package.json
+# Effects require the target directory to be a checkout of the target repository.
+git -c init.defaultBranch=main -C src init -q
+git -C src remote add origin https://github.com/acme/app.git
 cat >bin/curl <<'MOCK'
 #!/bin/bash
 printf '%s\n' "$*" >> requests
@@ -55,7 +58,22 @@ with patch.object(cti_publish,'publish') as publish, patch.object(cti_publish,'b
     assert run(rows,'--sync','--apply') == 0
     assert run(rows,'--publish','--apply') == 0
     assert publish.call_count==1 and len(publish.call_args.args[1])==2 and not beads.called
+    assert publish.call_args.kwargs == {'allow_public': False}
     assert run(rows,'--beads','--apply') == 0 and beads.call_count==1
+    def origin(url):
+        subprocess.run(['git','-C','src','remote','set-url','origin',url], check=True)
+    for url in ('https://github.com/acme/other.git', 'https://github.com/acme/app.evil/x',
+                'https://example.com/acme/app.git', 'git@github.com:acme/app-fork.git'):
+        origin(url)
+        assert run(rows,'--publish','--apply') == 1 and publish.call_count==1
+        assert run(rows,'--beads','--apply') == 1 and beads.call_count==1
+    origin('git@github.com:Acme/App.git')
+    os.environ['GIT_DIR'] = '/nonexistent'
+    assert run(rows,'--beads','--apply') == 0 and beads.call_count==2
+    del os.environ['GIT_DIR']
+    origin('https://github.com/acme/app.git')
+    assert run(rows,'--publish','--apply','--allow-public') == 0
+    assert publish.call_count==2 and publish.call_args.kwargs == {'allow_public': True}
     publish.side_effect = cti_publish.Deferred()
     assert run(rows,'--publish','--apply') == 75
     publish.reset_mock()
@@ -117,4 +135,4 @@ source "$R/lib/skills.sh"
 RALPH_SKILL_PROBATION_SECONDS=0 verify_skills
 jq -e '.verified==true' "$candidate" >/dev/null
 if grep -rqF 'private-token' .ralph; then exit 1; fi
-printf 'TOTAL: 27 passed, 0 failed\n'
+printf 'TOTAL: 39 passed, 0 failed\n'

@@ -92,7 +92,7 @@ _LOOKUP = """
 query($owner:String!, $name:String!, $cursor:String) {
   viewer { login }
   repository(owner:$owner, name:$name) {
-    id nameWithOwner hasIssuesEnabled isArchived
+    id nameWithOwner hasIssuesEnabled isArchived visibility
     issues(first:100, after:$cursor, states:[OPEN,CLOSED]) {
       totalCount pageInfo { hasNextPage endCursor }
       nodes { id state title body viewerDidAuthor editor { login } }
@@ -113,7 +113,7 @@ def _graphql(deadline, query, **variables):
     return response["data"]
 
 
-def _lookup(repo, deadline):
+def _lookup(repo, deadline, allow_public=False):
     owner, name = repo.split("/")
     issue = identity = cursor = None
     seen = set()
@@ -123,11 +123,17 @@ def _lookup(repo, deadline):
         target = data["repository"]
         _require(target["nameWithOwner"].lower() == repo.lower())
         _require(target["hasIssuesEnabled"] is True and target["isArchived"] is False)
+        # The digest lists unremediated advisories against this repository's
+        # dependencies. On anything but a private repository that is a public
+        # disclosure, so it needs the operator's explicit, per-run consent.
+        visibility = target["visibility"]
+        _require(visibility in ("PRIVATE", "INTERNAL", "PUBLIC"))
+        _require(visibility == "PRIVATE" or allow_public is True)
         page = target["issues"]
         total = page["totalCount"]
         _require(type(total) is int and 0 <= total <= 500)
         _require(isinstance(actor, str) and actor and isinstance(target["id"], str) and target["id"])
-        current = (target["id"], actor, total)
+        current = (target["id"], actor, total, visibility)
         _require(identity in (None, current))
         identity = current
         _require(isinstance(page["nodes"], list) and len(page["nodes"]) <= 100)
@@ -228,8 +234,11 @@ def _parse(repo, marker, body):
     return old
 
 
-def publish(repo, findings, resolved=None):
-    """One issue, one mutation at most. Absence from a feed is never proof of a fix."""
+def publish(repo, findings, resolved=None, allow_public=False):
+    """One issue, one mutation at most. Absence from a feed is never proof of a fix.
+
+    Refuses unless the repository is private, or allow_public is exactly True.
+    """
     with _boundary() as deadline:
         fresh = _rows(repo, findings)
         if resolved is None:
@@ -240,7 +249,7 @@ def publish(repo, findings, resolved=None):
         if not fresh and not cleared:
             return
         marker = f"<!-- ralph-cti:digest:{_digest(repo)} -->"
-        repository_id, issue = _lookup(repo, deadline)
+        repository_id, issue = _lookup(repo, deadline, allow_public)
         old = _parse(repo, marker, issue["body"]) if issue else {}
         current = old.copy()
         for key, proof in cleared.items():

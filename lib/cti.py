@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 from xml.etree.ElementTree import ParseError
@@ -23,6 +24,11 @@ from cti_custom import require, unique
 from cti_evidence import FEEDS, correlate, digest, markdown, project
 
 REPO = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{1,100}")
+# The GitHub remote forms git writes for a clone: HTTPS (optionally with a
+# user), scp-like SSH and ssh:// URLs, each with an optional .git suffix.
+ORIGIN = re.compile(r"(?:https://(?:[^@/\s]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)"
+                    r"([a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{1,100}?)(?:\.git)?/?",
+                    re.IGNORECASE)
 LIMIT = 2 * 1024 * 1024
 TTL = 900
 
@@ -106,6 +112,29 @@ def policy(path, repo):
                     or cti_feeds.GHSA.fullmatch(value)):
                 cti_custom.observable(value)
     return cfg, asset
+
+
+def bound(asset, repo):
+    """True only when asset sits in a git checkout whose origin is github.com/<repo>.
+
+    Effects attribute the scan to `repo`. A policy that maps `repo` to some other
+    directory would otherwise publish or record one tree's exposure under another
+    repository's name. Inherited GIT_* variables are dropped so GIT_DIR and
+    friends cannot point the lookup at a different repository.
+    """
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "-C", str(asset),
+             "config", "--local", "--get", "remote.origin.url"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            cwd="/", env=env, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0 or len(proc.stdout) > 512:
+        return False
+    match = ORIGIN.fullmatch(proc.stdout.decode("utf-8", "replace").strip())
+    return match is not None and match.group(1).lower() == repo.lower()
 
 
 def collect(repo, cfg, assets, gaps, previous=None):
@@ -197,6 +226,8 @@ def main(argv):
     parser.add_argument("--once", action="store_true", help="one bounded scan (default)")
     for name in ("learn", "sync", "publish", "beads", "apply"):
         parser.add_argument("--" + name, action="store_true")
+    parser.add_argument("--allow-public", action="store_true",
+                        help="let --publish write the digest to a repository that is not private")
     parser.add_argument("--resolve", action="append", default=[], metavar="CTI_KEY")
     parser.add_argument("--analyze", action="store_true", help="two local review passes, requires --sandbox")
     parser.add_argument("--sandbox", action="store_true", help="require an offline digest-pinned Docker image")
@@ -206,6 +237,8 @@ def main(argv):
     effects = args.publish or args.beads or args.learn or args.sync
     if args.apply != effects or (args.resolve and not args.publish) or (effects and args.command != "scan"):
         parser.error("effects require named intent and apply")
+    if args.allow_public and not args.publish:
+        parser.error("--allow-public only qualifies --publish")
     if args.command != "scan" and (args.refresh or args.once):
         parser.error("scan options")
     repo = args.repo
@@ -259,6 +292,10 @@ def main(argv):
             # Recheck operator scope and inventory just before leaving the local boundary.
             if policy(args.config, repo) != (cfg, asset):
                 return 75
+            if not bound(asset, repo):
+                print("cti: refused: the target directory is not a checkout of the target repository",
+                      file=sys.stderr)
+                return 1
             current, complete = cti_assets.inventory(asset)
             if current != doc["assets"] or (not complete and args.resolve):
                 return 75
