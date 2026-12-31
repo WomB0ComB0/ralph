@@ -160,7 +160,9 @@ for page in range(16):
     check(more('tick')['gaps'] == (['signals'] if page < 15 else []))
     check(source()['cursor'] == (page + 1) * 64 % 1024 and source()['failures'] == 0)
 check(source()['last_complete'] == now and more('stats')['events']['signal.open'] == 1024)
-# The independent listing cap remains a hard coverage gap.
+# The independent listing cap remains a hard coverage gap. Pin it low so the
+# fixture stays small; the production cap is far above any real listing.
+store.agent_sources._MAX_NAMES = 1024
 add_signal(1024)
 now += 1
 check(more('tick')['gaps'] == ['signals'] and source()['retry_at'] > now)

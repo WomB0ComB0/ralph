@@ -19,7 +19,13 @@ _REASONS = {"completion_signal", "backlog_drained", "stall_limit", "budget_excee
             "max_iterations", "unclean_exit_detected", "signal_int", "signal_term", "signal_hup",
             "single_iteration", "process_exit", "unexpected_exit"}
 _MAX_FILES = 64
-_MAX_NAMES = 1024
+# Bounds one directory listing, not one read pass: _MAX_FILES already pages the
+# reads through cursors. A listing cut short is an arbitrary scandir subset and
+# marks the source incomplete even for tracked callers, so at the old 1024 a
+# long-lived checkout (10k+ run directories) skipped its newest runs and never
+# finished a pass. Run retention (`ralph resource report --prune-runs N`) keeps
+# real checkouts far below this.
+_MAX_NAMES = 65536
 _MAX_BYTES = 8 * 1024 * 1024
 
 
