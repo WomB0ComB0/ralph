@@ -18,6 +18,9 @@ cti --help | grep -q 'scan'
 deny scan --repo acme/other
 deny scan --repo acme/widgets --apply
 deny scan --repo acme/widgets --publish
+deny scan --repo acme/widgets --allow-public
+deny scan --repo acme/widgets --beads --allow-public --apply
+deny scan --repo acme/widgets --publish --allow-public
 deny scan --repo acme/widgets --analyze
 deny scan --repo acme/widgets --fix-security
 deny report --repo acme/widgets --publish --apply

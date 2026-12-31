@@ -517,7 +517,15 @@ requires manual evaluation for actual runtime exposure.
 Every command below performs a fresh scan. Only corroborated matches qualify.
 Review the destination before publishing. A public issue exposes the advisory,
 score, citations and stable package fingerprints. A reader could guess common
-package names from these fingerprints.
+package names from these fingerprints. `--publish` therefore refuses any
+repository that GitHub does not report as private, unless that run also passes
+`--allow-public`.
+
+Every effect (`--learn`, `--sync`, `--publish`, `--beads`) also requires the
+configured target directory to be inside a git checkout whose `origin` is
+`github.com/<owner>/<name>` for the target repository. A policy that maps a
+repository to some other directory is refused rather than reported under the
+wrong name.
 
 ```bash
 ralph cti scan --repo acme/widget --learn --apply

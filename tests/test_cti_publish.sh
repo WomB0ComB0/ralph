@@ -71,7 +71,8 @@ if sys.argv[0].endswith("gh"):
         else:
             assert args["cursor"] == "cursor-1"
     repo = {"id": "R_1", "nameWithOwner": "org/other" if mode == "moved" else "org/example",
-            "issues": page, "isArchived": mode == "archived", "hasIssuesEnabled": mode != "disabled"}
+            "issues": page, "isArchived": mode == "archived", "hasIssuesEnabled": mode != "disabled",
+            "visibility": {"public": "PUBLIC", "internal": "INTERNAL", "unknown": "SECRET"}.get(mode, "PRIVATE")}
     result = {"data": {"viewer": {"login": "bot"}, "repository": repo}}
     if mode == "errors":
         result["errors"] = [{"message": "Reading failed"}]
@@ -191,12 +192,22 @@ refuse(publish, [], "", {first["key"]: {a}})
 refuse(publish, [], "", {first["key"]: {b}})
 publish(repo, [], {first["key"]: {a, b}})
 check(len(emitted()) == 7 and first["key"] not in body())
+# An open-advisory digest is a disclosure anywhere but a private repository.
+for mode in ("public", "internal", "unknown"):
+    refuse(publish, [first], mode)
+for flag in ("yes", 1, None):
+    refuse(publish, [first], "public", None, flag)
+refuse(publish, [first], "unknown", None, True)
+Path("mode").write_text(json.dumps("public"))
+publish(repo, [first], None, True)
+Path("mode").unlink()
+check(len(emitted()) == 8 and first["key"] in body())
 refuse(beads, [missing_verify], "")
 refuse(beads, [first], "malformed")
 refuse(beads, [first], "outage")
 beads(repo, [first])
 beads(repo, [first])
-check(len(emitted()) == 8 and "CVE-2025-12345" in emitted()[-1] and "https://" not in emitted()[-1])
+check(len(emitted()) == 9 and "CVE-2025-12345" in emitted()[-1] and "https://" not in emitted()[-1])
 refuse(beads, [first], "duplicate")
 Path(".ralph/beads/tasks.db").unlink()
 Path(".ralph/beads/tasks.db").symlink_to(Path.cwd() / "writes")

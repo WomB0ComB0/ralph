@@ -96,7 +96,7 @@ def apply(args, doc):
         return 75
     try:
         if args.publish:
-            cti_publish.publish(repo, findings, proofs)
+            cti_publish.publish(repo, findings, proofs, allow_public=args.allow_public is True)
         if args.beads:
             cti_publish.beads(repo, findings)
         if args.learn or args.sync:
